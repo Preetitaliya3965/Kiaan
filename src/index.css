@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@theme {
+  --font-serif: "Playfair Display", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-cream-50: #FCF9F2;
+  --color-cream-100: #F6F1E7;
+  --color-cream-200: #EFE7D8;
+  --color-cream-300: #E2D6C3;
+  --color-espresso-950: #1F140E;
+  --color-espresso-900: #2C1A10;
+  --color-espresso-800: #3B2314;
+  --color-espresso-700: #523422;
+  --color-espresso-600: #6E4B37;
+  --color-espresso-500: #8A6A56;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #F6F1E7;
+    color: #1F140E;
+  }
+
+  h1, h2, .font-display {
+    font-family: var(--font-serif);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #EFE7D8;
+}
+::-webkit-scrollbar-thumb {
+  background: #C7B69D;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #8A6A56;
+}
+
+/* Thermal & A4 Bill Print Rules */
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #printable-bill,
+  #printable-bill * {
+    visibility: visible !important;
+  }
+  #printable-bill {
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    max-width: 80mm !important;
+    margin: 0 auto !important;
+    padding: 8px !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  #printable-bill[data-paper-width="58mm"] {
+    max-width: 58mm !important;
+    padding: 4px !important;
+    font-size: 11px !important;
+  }
+  #printable-bill[data-paper-width="80mm"] {
+    max-width: 80mm !important;
+  }
+  #printable-bill[data-paper-width="A4"] {
+    max-width: 190mm !important;
+    padding: 12mm !important;
+  }
+}

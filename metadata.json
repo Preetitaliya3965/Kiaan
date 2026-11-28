@@ -1,0 +1,6 @@
+{
+  "name": "KIAAN CAFE",
+  "description": "Complete Cafe POS, Table Management, Billing, Purchase Tracking, Outstanding Receivables & Profit/Loss Management Software for KIAAN CAFE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
