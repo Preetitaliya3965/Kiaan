@@ -1,391 +1,328 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  ArrowLeft,
   ArrowRightLeft,
-  Award,
+  CalendarClock,
   CheckCircle2,
   Clock,
-  Minus,
-  Plus,
+  Edit3,
+  GitMerge,
   Printer,
+  Receipt,
   RefreshCw,
-  Save,
-  Search,
   Trash2,
+  Users,
   Utensils,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { formatDateIST, formatDateTimeIST, formatINR, formatTimeIST } from '../lib/format.ts';
+import { formatDateTimeIST, formatINR } from '../lib/format.ts';
+import {
+  clearOrderBillingMeta,
+  parseItemNotesAndDiscount,
+} from '../lib/orderMeta.ts';
 import { BillReceiptModal } from '../components/BillReceiptModal.tsx';
-import type {
-  Bill,
-  CafeTable,
-  Customer,
-  Employee,
-  MenuCategory,
-  OrderItem,
-  Product,
-} from '../types.ts';
+import type { Bill, CafeTable, Customer, Employee } from '../types.ts';
 
 interface TablesPageProps {
   onProceedToBill?: (table: CafeTable) => void;
+  initialNotice?: string | null;
+  onConsumeNotice?: () => void;
 }
 
-export function TablesPage(_props: TablesPageProps) {
+export function TablesPage({ onProceedToBill, initialNotice, onConsumeNotice }: TablesPageProps) {
   const { actor, apiFetch, settings, syncVersion } = useAuth();
   const [tables, setTables] = useState<CafeTable[]>([]);
-  const [categories, setCategories] = useState<MenuCategory[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [pendingBills, setPendingBills] = useState<Bill[]>([]);
 
-  // When selectedTableId is non-null, TablesPage switches to the dedicated Table View
-  const [selectedTableId, setSelectedTableId] = useState<number | null>(null);
-  const [showMenuCatalog, setShowMenuCatalog] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'available' | 'occupied' | 'billing_pending' | 'reserved'>('all');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busyTableId, setBusyTableId] = useState<number | null>(null);
 
-  const [draftItems, setDraftItems] = useState<OrderItem[]>([]);
-  const [orderNotes, setOrderNotes] = useState('');
-  const [activeCategory, setActiveCategory] = useState<number | 'all'>('all');
-  const [search, setSearch] = useState('');
-  const [transferTargetId, setTransferTargetId] = useState<number | ''>('');
-  const [loadingData, setLoadingData] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const [billError, setBillError] = useState<string | null>(null);
-
-  // Payment & Loyalty state shown at the bottom of the selected table page
-  const [customerName, setCustomerName] = useState('');
+  // Selected Table Settle / Details Modal
+  const [activeTableId, setActiveTableId] = useState<number | null>(null);
   const [customerPhone, setCustomerPhone] = useState('');
+  const [customerName, setCustomerName] = useState('');
   const [discountAmount, setDiscountAmount] = useState('0');
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'upi' | 'split' | 'credit'>('cash');
+  const [additionalCharges, setAdditionalCharges] = useState('0');
+  const [selectedOfferId, setSelectedOfferId] = useState<number | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'upi' | 'card' | 'split' | 'credit'>('cash');
   const [cashAmount, setCashAmount] = useState('');
   const [upiAmount, setUpiAmount] = useState('');
-  const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | ''>(
-    actor?.employeeId ?? ''
-  );
-  const [settlingBill, setSettlingBill] = useState(false);
-  const [activeReceiptBill, setActiveReceiptBill] = useState<Bill | null>(null);
-  const [pendingBills, setPendingBills] = useState<Bill[]>([]);
+  const [cardAmount, setCardAmount] = useState('');
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | ''>(actor?.employeeId ?? '');
+  const [settling, setSettling] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  // Transfer & Merge Modals
+  const [transferSource, setTransferSource] = useState<CafeTable | null>(null);
+  const [transferTargetId, setTransferTargetId] = useState<number | ''>('');
+  const [mergeTarget, setMergeTarget] = useState<CafeTable | null>(null);
+  const [mergeSourceId, setMergeSourceId] = useState<number | ''>('');
+  const [confirmClearId, setConfirmClearId] = useState<number | null>(null);
+
+  // Pending Counter Bill Settle Modal
   const [settlingCounterBill, setSettlingCounterBill] = useState<Bill | null>(null);
-  const [counterPayMethod, setCounterPayMethod] = useState<'cash' | 'upi' | 'split'>('cash');
+  const [counterPayMethod, setCounterPayMethod] = useState<'cash' | 'upi' | 'card' | 'split'>('cash');
   const [counterCashAmt, setCounterCashAmt] = useState('');
   const [counterUpiAmt, setCounterUpiAmt] = useState('');
-  const [counterSettleError, setCounterSettleError] = useState<string | null>(null);
+  const [counterCardAmt, setCounterCardAmt] = useState('');
+  const [counterError, setCounterError] = useState<string | null>(null);
   const [counterSettling, setCounterSettling] = useState(false);
 
+  const [activeReceiptBill, setActiveReceiptBill] = useState<Bill | null>(null);
+  const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
+
   const loadData = useCallback(async () => {
-    setLoadingData(true);
+    setLoading(true);
     try {
-      const [tblsRes, menuRes, loyaltyRes, empsRes, billsRes] = await Promise.allSettled([
+      const [tblsRes, loyaltyRes, empsRes, billsRes] = await Promise.allSettled([
         apiFetch<CafeTable[]>('/api/tables'),
-        apiFetch<{ categories: MenuCategory[]; products: Product[] }>('/api/menu'),
         apiFetch<{ customers: Customer[] }>('/api/loyalty/customers'),
         apiFetch<Employee[]>('/api/employees'),
         apiFetch<Bill[]>('/api/bills?limit=100'),
       ]);
 
-      const failures: string[] = [];
-
       if (tblsRes.status === 'fulfilled') {
         setTables(Array.isArray(tblsRes.value) ? tblsRes.value : []);
+        setError(null);
       } else {
-        failures.push('tables');
-      }
-
-      if (menuRes.status === 'fulfilled') {
-        const cats = Array.isArray(menuRes.value?.categories) ? menuRes.value.categories : [];
-        const prods = Array.isArray(menuRes.value?.products) ? menuRes.value.products : [];
-        setCategories(cats);
-        setProducts(prods.filter((p) => p.available !== false));
-      } else {
-        failures.push('menu');
+        setError('Could not load cafe tables.');
       }
 
       if (loyaltyRes.status === 'fulfilled') {
-        setCustomers(
-          Array.isArray(loyaltyRes.value?.customers) ? loyaltyRes.value.customers : []
-        );
+        setCustomers(Array.isArray(loyaltyRes.value?.customers) ? loyaltyRes.value.customers : []);
       }
-
       if (empsRes.status === 'fulfilled') {
-        const empRows = Array.isArray(empsRes.value) ? empsRes.value : [];
-        setEmployees(empRows.filter((e) => e.active !== false));
+        const rows = Array.isArray(empsRes.value) ? empsRes.value : [];
+        setEmployees(rows.filter((e) => e.active !== false));
       }
-
       if (billsRes.status === 'fulfilled') {
-        const billRows = Array.isArray(billsRes.value) ? billsRes.value : [];
+        const rows = Array.isArray(billsRes.value) ? billsRes.value : [];
         setPendingBills(
-          billRows.filter(
-            (b) =>
-              b.tableId == null &&
-              b.paymentStatus !== 'paid' &&
-              Number(b.outstandingAmount) > 0.01
+          rows.filter(
+            (b) => b.tableId == null && b.paymentStatus !== 'paid' && Number(b.outstandingAmount) > 0.01
           )
         );
       }
-
-      if (failures.length > 0) {
-        setLoadError(`Could not load ${failures.join(' and ')}. Please tap Retry.`);
-      } else {
-        setLoadError(null);
-      }
     } finally {
-      setLoadingData(false);
+      setLoading(false);
     }
   }, [apiFetch]);
 
   useEffect(() => {
     loadData();
-  }, [
-    loadData,
-    syncVersion.tables,
-    syncVersion.orders,
-    syncVersion.menu,
-    syncVersion.loyalty,
-    syncVersion.bills,
-  ]);
+  }, [loadData, syncVersion.tables, syncVersion.orders, syncVersion.bills, syncVersion.loyalty]);
 
-  const selectedTable = tables.find((t) => t.id === selectedTableId) ?? null;
+  useEffect(() => {
+    if (!initialNotice) return;
+    setNotice(initialNotice);
+    onConsumeNotice?.();
+  }, [initialNotice, onConsumeNotice]);
 
-  const openTable = (table: CafeTable) => {
-    const items =
-      table.currentOrder?.items.map((it) => ({
-        productId: it.productId,
-        productName: it.productName,
-        unitPrice: it.unitPrice,
-        quantity: it.quantity,
-        taxRate: it.taxRate,
-        notes: it.notes || '',
-      })) ?? [];
-    setSelectedTableId(table.id);
-    setDraftItems(items);
-    setOrderNotes(table.currentOrder?.notes || '');
-    setShowMenuCatalog(items.length === 0);
-    setTransferTargetId('');
-    setFeedback(null);
-    setBillError(null);
-    setCustomerName(table.currentOrder?.customerName || '');
-    setCustomerPhone(table.currentOrder?.customerPhone || '');
-    setDiscountAmount('0');
-    setPaymentMethod('cash');
+  const activeTable = tables.find((t) => t.id === activeTableId) ?? null;
+
+  const openSettleModal = (table: CafeTable) => {
+    const ord = table.currentOrder;
+    const itemDiscSum = (ord?.items || []).reduce((sum, it) => {
+      const explicitDisc = Number(it.discountAmount || 0);
+      return sum + (explicitDisc > 0 ? explicitDisc : parseItemNotesAndDiscount(it.notes).itemDiscount);
+    }, 0);
+    const savedTotalDisc = Number(ord?.discountAmount || 0);
+    const totalSavedDisc =
+      Math.round(
+        Math.max(
+          savedTotalDisc,
+          itemDiscSum + Number(ord?.billDiscountAmount ?? ord?.manualDiscount ?? 0)
+        ) * 100
+      ) / 100;
+    const savedExtra = Math.max(0, Math.round(Number(ord?.additionalCharges || 0) * 100) / 100);
+
+    setActiveTableId(table.id);
+    setCustomerName(ord?.customerName || '');
+    setCustomerPhone(ord?.customerPhone || '');
+    setDiscountAmount(totalSavedDisc > 0 ? String(totalSavedDisc) : '0');
+    setAdditionalCharges(savedExtra > 0 ? String(savedExtra) : '0');
+    setSelectedOfferId(ord?.selectedOfferId ?? null);
+    setPaymentMethod(ord?.paymentMethod || 'cash');
     setCashAmount('');
     setUpiAmount('');
+    setCardAmount('');
+    setModalError(null);
+    setConfirmClearId(null);
   };
 
-  const closeTableView = () => {
-    setSelectedTableId(null);
-    setFeedback(null);
-    setBillError(null);
-  };
-
-  // Sync incoming remote updates for selected table
-  useEffect(() => {
-    if (!selectedTable) return;
-    if (selectedTable.currentOrder) {
-      setDraftItems(
-        selectedTable.currentOrder.items.map((it) => ({
-          productId: it.productId,
-          productName: it.productName,
-          unitPrice: it.unitPrice,
-          quantity: it.quantity,
-          taxRate: it.taxRate,
-          notes: it.notes || '',
-        }))
+  const handleToggleReserve = async (table: CafeTable) => {
+    setBusyTableId(table.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await apiFetch<CafeTable[]>(`/api/tables/${table.id}/reserve`, {
+        method: 'POST',
+        body: JSON.stringify({ reserved: table.status !== 'reserved' }),
+      });
+      setTables(updated);
+      setNotice(
+        table.status === 'reserved'
+          ? `${table.name} reservation released.`
+          : `${table.name} marked as Reserved.`
       );
-      setOrderNotes(selectedTable.currentOrder.notes || '');
-      if (selectedTable.currentOrder.customerName) {
-        setCustomerName(selectedTable.currentOrder.customerName);
-      }
-      if (selectedTable.currentOrder.customerPhone) {
-        setCustomerPhone(selectedTable.currentOrder.customerPhone);
-      }
-    } else if (selectedTable.status === 'available') {
-      setDraftItems([]);
-      setOrderNotes('');
+    } catch (err: any) {
+      setError(err.message || 'Failed to update reservation');
+    } finally {
+      setBusyTableId(null);
     }
-  }, [selectedTable?.updatedAt, selectedTable?.currentOrderId]);
-
-  const addProduct = (product: Product) => {
-    setDraftItems((prev) => {
-      const idx = prev.findIndex((i) => i.productId === product.id && !i.notes);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = { ...copy[idx], quantity: copy[idx].quantity + 1 };
-        return copy;
-      }
-      return [
-        ...prev,
-        {
-          productId: product.id,
-          productName: product.name,
-          unitPrice: product.price,
-          quantity: 1,
-          taxRate: product.taxRate,
-          notes: '',
-        },
-      ];
-    });
   };
 
-  const updateQty = (idx: number, delta: number) => {
-    setDraftItems((prev) => {
-      const next = [...prev];
-      const q = next[idx].quantity + delta;
-      if (q <= 0) {
-        next.splice(idx, 1);
-      } else {
-        next[idx] = { ...next[idx], quantity: q };
-      }
-      return next;
-    });
+  const handleClearTable = async (table: CafeTable) => {
+    setBusyTableId(table.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await apiFetch<CafeTable[]>(`/api/tables/${table.id}/clear`, {
+        method: 'POST',
+      });
+      clearOrderBillingMeta(table.currentOrderId);
+      setTables(updated);
+      setConfirmClearId(null);
+      if (activeTableId === table.id) setActiveTableId(null);
+      setNotice(`${table.name} closed and marked Available.`);
+    } catch (err: any) {
+      setError(err.message || 'Failed to close table');
+    } finally {
+      setBusyTableId(null);
+    }
   };
 
-  const removeItem = (idx: number) => {
-    setDraftItems((prev) => prev.filter((_, i) => i !== idx));
+  const handleTransferSubmit = async () => {
+    if (!transferSource || !transferTargetId) return;
+    setBusyTableId(transferSource.id);
+    setError(null);
+    try {
+      const updated = await apiFetch<CafeTable[]>(`/api/tables/${transferSource.id}/transfer`, {
+        method: 'POST',
+        body: JSON.stringify({ targetTableId: Number(transferTargetId) }),
+      });
+      setTables(updated);
+      setNotice(`Order transferred from ${transferSource.name}.`);
+      setTransferSource(null);
+      setTransferTargetId('');
+    } catch (err: any) {
+      setError(err.message || 'Failed to transfer table order');
+    } finally {
+      setBusyTableId(null);
+    }
+  };
+
+  const handleMergeSubmit = async () => {
+    if (!mergeTarget || !mergeSourceId) return;
+    setBusyTableId(mergeTarget.id);
+    setError(null);
+    try {
+      const updated = await apiFetch<CafeTable[]>(`/api/tables/${mergeTarget.id}/merge`, {
+        method: 'POST',
+        body: JSON.stringify({ sourceTableId: Number(mergeSourceId) }),
+      });
+      setTables(updated);
+      setNotice(`Tables merged into ${mergeTarget.name}.`);
+      setMergeTarget(null);
+      setMergeSourceId('');
+    } catch (err: any) {
+      setError(err.message || 'Failed to merge tables');
+    } finally {
+      setBusyTableId(null);
+    }
   };
 
   const taxEnabled = settings?.taxEnabled ?? true;
-  const loyaltyEnabled = settings?.loyaltyEnabled ?? true;
-  const loyaltyPointsPerBill = Math.max(0, Math.floor(Number(settings?.loyaltyPointsPerBill ?? 5)));
-  const loyaltyMinBillAmount = Math.max(0, Number(settings?.loyaltyMinBillAmount ?? 150));
   const canDiscount = actor?.role === 'admin' || actor?.permissions?.canDiscount;
-
   const trimmedPhone = customerPhone.trim();
   const matchedCustomer = trimmedPhone
     ? customers.find((c) => c.phone.trim() === trimmedPhone) ?? null
     : null;
 
-  const customerSuggestions =
-    !matchedCustomer && (trimmedPhone.length >= 2 || customerName.trim().length >= 2)
-      ? customers
-          .filter((c) => {
-            const qPhone = trimmedPhone.toLowerCase();
-            const qName = customerName.trim().toLowerCase();
-            return (
-              (qPhone && c.phone.toLowerCase().includes(qPhone)) ||
-              (qName && c.name.toLowerCase().includes(qName))
-            );
-          })
-          .slice(0, 3)
-      : [];
-
-  const subtotal = draftItems.reduce(
-    (s, i) => s + Number(i.unitPrice) * i.quantity,
-    0
+  const activeItems = activeTable?.currentOrder?.items || [];
+  const activeSubtotal = activeItems.reduce((s, it) => s + Number(it.unitPrice) * it.quantity, 0);
+  const activeItemDiscountSum = activeItems.reduce((sum, it) => {
+    const lineSub = Number(it.unitPrice) * it.quantity;
+    const explicitDisc = Number(it.discountAmount || 0);
+    const lineDisc = explicitDisc > 0 ? explicitDisc : parseItemNotesAndDiscount(it.notes).itemDiscount;
+    return sum + Math.min(lineSub, Math.max(0, lineDisc));
+  }, 0);
+  const parsedDiscount = Math.min(
+    activeSubtotal,
+    Math.max(activeItemDiscountSum, Math.max(0, Number(discountAmount || 0)))
   );
-  const parsedDiscount = Math.min(subtotal, Math.max(0, Number(discountAmount || 0)));
-
-  const discountFactor =
-    subtotal > 0 ? Math.max(0, subtotal - parsedDiscount) / subtotal : 1;
-  const rawTax = taxEnabled
-    ? draftItems.reduce(
-        (s, i) => s + Number(i.unitPrice) * i.quantity * (Number(i.taxRate) / 100),
-        0
-      )
+  const billLevelDisc = Math.max(0, parsedDiscount - activeItemDiscountSum);
+  const afterItemDisc = Math.max(0, activeSubtotal - activeItemDiscountSum);
+  const rawTaxAfterItemDisc = taxEnabled
+    ? activeItems.reduce((s, it) => {
+        const lineSub = Number(it.unitPrice) * it.quantity;
+        const explicitDisc = Number(it.discountAmount || 0);
+        const lineDisc = Math.min(
+          lineSub,
+          Math.max(0, explicitDisc > 0 ? explicitDisc : parseItemNotesAndDiscount(it.notes).itemDiscount)
+        );
+        return s + Math.max(0, lineSub - lineDisc) * (Number(it.taxRate) / 100);
+      }, 0)
     : 0;
-  const taxAmount = Math.round(rawTax * discountFactor * 100) / 100;
-  const grandTotal = Math.round(Math.max(0, subtotal - parsedDiscount + taxAmount) * 100) / 100;
-  const estimatedEarnedPoints =
-    loyaltyEnabled &&
-    (matchedCustomer || trimmedPhone) &&
-    grandTotal > 0 &&
-    grandTotal >= loyaltyMinBillAmount &&
-    loyaltyPointsPerBill > 0
-      ? loyaltyPointsPerBill
-      : 0;
+  const discountFactor =
+    afterItemDisc > 0 ? Math.max(0, afterItemDisc - billLevelDisc) / afterItemDisc : 1;
+  const activeTax = Math.round(rawTaxAfterItemDisc * discountFactor * 100) / 100;
+  const activeExtraCharges = Math.max(0, Math.round(Number(additionalCharges || 0) * 100) / 100);
+  const activeTotal =
+    Math.round(Math.max(0, activeSubtotal - parsedDiscount + activeTax + activeExtraCharges) * 100) /
+    100;
 
-  const saveOrder = async (targetStatus: 'occupied' | 'billing_pending') => {
-    if (!selectedTable) return;
-    setSaving(true);
-    setFeedback(null);
-    setBillError(null);
-    try {
-      const updated = await apiFetch<CafeTable[]>(`/api/tables/${selectedTable.id}/order`, {
-        method: 'POST',
-        body: JSON.stringify({
-          items: draftItems,
-          status: targetStatus,
-          notes: orderNotes,
-          customerName: customerName.trim(),
-          customerPhone: trimmedPhone,
-        }),
-      });
-      setTables(updated);
-      setFeedback(
-        draftItems.length === 0
-          ? `${selectedTable.name} cleared and marked Available.`
-          : `Order saved to ${selectedTable.name}.`
-      );
-    } catch (err: any) {
-      setBillError(err.message || 'Failed to save order');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleTransfer = async () => {
-    if (!selectedTable || !transferTargetId) return;
-    setSaving(true);
-    setBillError(null);
-    try {
-      const updated = await apiFetch<CafeTable[]>(`/api/tables/${selectedTable.id}/transfer`, {
-        method: 'POST',
-        body: JSON.stringify({ targetTableId: Number(transferTargetId) }),
-      });
-      setTables(updated);
-      setSelectedTableId(Number(transferTargetId));
-      setTransferTargetId('');
-      setFeedback('Table order transferred successfully.');
-    } catch (err: any) {
-      setBillError(err.message || 'Transfer failed');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handlePrintDraftBill = async () => {
-    if (!selectedTable || draftItems.length === 0) return;
-    await saveOrder('billing_pending');
-    setTimeout(() => {
-      window.print();
-    }, 80);
-  };
-
-  const handleCompleteAndPrintBill = async () => {
-    if (!selectedTable || draftItems.length === 0) return;
-    setBillError(null);
-    setSettlingBill(true);
-
+  const handleSettleTableBill = async () => {
+    if (!activeTable || activeItems.length === 0 || settling) return;
+    setModalError(null);
+    setSettling(true);
     try {
       const payload: any = {
-        tableId: selectedTable.id,
-        orderId: selectedTable.currentOrder?.id ?? null,
-        customerId: matchedCustomer?.id ?? null,
+        tableId: activeTable.id,
+        orderId: activeTable.currentOrder?.id ?? null,
+        orderType: /^\s*takeaway\b/i.test(activeTable.name) ? 'takeaway' : 'dine_in',
+        customerId: matchedCustomer?.id ?? activeTable.currentOrder?.customerId ?? null,
         customerName: customerName.trim() || matchedCustomer?.name || '',
         customerPhone: trimmedPhone,
-        items: draftItems.map((it) => ({
-          productId: it.productId,
-          productName: it.productName,
-          unitPrice: Number(it.unitPrice),
-          quantity: it.quantity,
-          taxRate: Number(it.taxRate),
-          notes: it.notes || '',
-        })),
+        items: activeItems.map((it) => {
+          const parsed = parseItemNotesAndDiscount(it.notes);
+          const explicitDisc = Number(it.discountAmount || 0);
+          return {
+            productId: it.productId,
+            productName: it.productName,
+            variantName: it.variantName || '',
+            addonsJson: Array.isArray(it.addonsJson) ? it.addonsJson : [],
+            unitPrice: Number(it.unitPrice),
+            quantity: it.quantity,
+            discountAmount: explicitDisc > 0 ? explicitDisc : parsed.itemDiscount,
+            taxRate: Number(it.taxRate),
+            notes: explicitDisc > 0 ? (it.notes || '') : parsed.notes,
+          };
+        }),
+        selectedOfferId,
+        manualDiscount: Math.max(0, Math.round(billLevelDisc * 100) / 100),
         discountAmount: parsedDiscount,
+        additionalCharges: activeExtraCharges,
         paymentMethod,
         employeeId: selectedEmployeeId || actor?.employeeId || null,
-        notes: orderNotes.trim(),
+        notes: activeTable.currentOrder?.notes || '',
       };
 
       if (paymentMethod === 'cash') {
-        payload.cashAmount = cashAmount !== '' ? Number(cashAmount) : grandTotal;
+        payload.cashAmount = cashAmount !== '' ? Number(cashAmount) : activeTotal;
       } else if (paymentMethod === 'upi') {
-        payload.upiAmount = upiAmount !== '' ? Number(upiAmount) : grandTotal;
+        payload.upiAmount = upiAmount !== '' ? Number(upiAmount) : activeTotal;
+      } else if (paymentMethod === 'card') {
+        payload.cardAmount = cardAmount !== '' ? Number(cardAmount) : activeTotal;
       } else if (paymentMethod === 'split') {
         payload.cashAmount = Number(cashAmount || 0);
         payload.upiAmount = Number(upiAmount || 0);
+        payload.cardAmount = Number(cardAmount || 0);
       }
 
       const createdBill = await apiFetch<Bill>('/api/bills', {
@@ -393,32 +330,18 @@ export function TablesPage(_props: TablesPageProps) {
         body: JSON.stringify(payload),
       });
 
-      setDraftItems([]);
-      setOrderNotes('');
+      clearOrderBillingMeta(activeTable.currentOrder?.id);
+      setActiveTableId(null);
+      setAutoPrintReceipt(true);
       setActiveReceiptBill(createdBill);
+      setNotice(`Bill ${createdBill.billNumber} generated and ${activeTable.name} closed.`);
       await loadData();
     } catch (err: any) {
-      setBillError(err.message || 'Failed to generate bill');
+      setModalError(err.message || 'Failed to generate bill');
     } finally {
-      setSettlingBill(false);
+      setSettling(false);
     }
   };
-
-  const filteredProducts = products.filter((p) => {
-    if (activeCategory !== 'all' && p.categoryId !== activeCategory) return false;
-    if (search.trim() && !p.name.toLowerCase().includes(search.toLowerCase())) return false;
-    return true;
-  });
-
-  const availableTargets = tables.filter(
-    (t) => t.status === 'available' && t.id !== selectedTable?.id
-  );
-
-  const selectedServerName =
-    employees.find((e) => e.id === Number(selectedEmployeeId))?.name ||
-    selectedTable?.currentOrder?.employeeName ||
-    actor?.name ||
-    'Staff';
 
   const openSettleCounterBill = (bill: Bill) => {
     const due = Number(bill.outstandingAmount || bill.totalAmount);
@@ -426,13 +349,14 @@ export function TablesPage(_props: TablesPageProps) {
     setCounterPayMethod('cash');
     setCounterCashAmt(due.toFixed(2));
     setCounterUpiAmt('0.00');
-    setCounterSettleError(null);
+    setCounterCardAmt('0.00');
+    setCounterError(null);
   };
 
   const handleSettleCounterBill = async () => {
     if (!settlingCounterBill) return;
     const due = Number(settlingCounterBill.outstandingAmount);
-    setCounterSettleError(null);
+    setCounterError(null);
     setCounterSettling(true);
     try {
       const payload: any = {
@@ -444,9 +368,12 @@ export function TablesPage(_props: TablesPageProps) {
         payload.amount = counterCashAmt !== '' ? Number(counterCashAmt) : due;
       } else if (counterPayMethod === 'upi') {
         payload.amount = counterUpiAmt !== '' ? Number(counterUpiAmt) : due;
+      } else if (counterPayMethod === 'card') {
+        payload.amount = counterCardAmt !== '' ? Number(counterCardAmt) : due;
       } else {
         payload.cashAmount = Number(counterCashAmt || 0);
         payload.upiAmount = Number(counterUpiAmt || 0);
+        payload.cardAmount = Number(counterCardAmt || 0);
       }
 
       const settled = await apiFetch<Bill>(`/api/bills/${settlingCounterBill.id}/payments`, {
@@ -454,665 +381,428 @@ export function TablesPage(_props: TablesPageProps) {
         body: JSON.stringify(payload),
       });
       setSettlingCounterBill(null);
+      setAutoPrintReceipt(true);
       setActiveReceiptBill(settled);
       await loadData();
     } catch (err: any) {
-      setCounterSettleError(err.message || 'Failed to settle bill');
+      setCounterError(err.message || 'Failed to settle bill');
     } finally {
       setCounterSettling(false);
     }
   };
 
-  // ============================================================
-  // VIEW 1: 7 TABLES OVERVIEW
-  // ============================================================
-  if (!selectedTable) {
-    return (
-      <div className="space-y-6">
-        {/* Status Legend */}
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] px-5 py-3.5">
-          <div>
-            <h2 className="font-serif text-lg font-bold text-[#1F140E]">
-              Cafe Floor — 7 Dining Tables
-            </h2>
-            <p className="text-xs text-[#6E4B37]">
-              Click any table to open its bill items, payment method, and print options
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-4 text-xs font-medium">
-            <span className="inline-flex items-center gap-1.5 text-[#15803D]">
-              <CheckCircle2 className="h-3.5 w-3.5" /> Available
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[#B91C1C]">
-              <Utensils className="h-3.5 w-3.5" /> Occupied
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[#C2410C]">
-              <Clock className="h-3.5 w-3.5" /> Billing Pending
-            </span>
-          </div>
+  const counts = {
+    all: tables.length,
+    available: tables.filter((t) => t.status === 'available').length,
+    occupied: tables.filter((t) => t.status === 'occupied').length,
+    billing_pending: tables.filter((t) => t.status === 'billing_pending').length,
+    reserved: tables.filter((t) => t.status === 'reserved').length,
+  };
+
+  const filteredTables = tables.filter((t) =>
+    statusFilter === 'all' ? true : t.status === statusFilter
+  );
+
+  const availableTargets = tables.filter(
+    (t) => t.status === 'available' && t.id !== transferSource?.id
+  );
+  const occupiedSources = tables.filter(
+    (t) => Boolean(t.currentOrderId) && t.id !== mergeTarget?.id
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Top Bar & Status Filter Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface px-5 py-3.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'all', label: `All Tables (${counts.all})` },
+              { id: 'available', label: `Available (${counts.available})` },
+              { id: 'occupied', label: `Occupied (${counts.occupied})` },
+              { id: 'billing_pending', label: `Bill Pending (${counts.billing_pending})` },
+              { id: 'reserved', label: `Reserved (${counts.reserved})` },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setStatusFilter(tab.id)}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                statusFilter === tab.id
+                  ? 'bg-espresso text-white'
+                  : 'bg-surface-alt text-ink-soft hover:bg-line hover:text-ink'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
-        {loadError && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#B91C1C]/30 bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B]">
-            <span>{loadError}</span>
-            <button
-              type="button"
-              onClick={() => void loadData()}
-              disabled={loadingData}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#B91C1C]/30 bg-white px-3 py-1 font-semibold text-[#991B1B] hover:bg-[#FEE2E2] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingData ? 'animate-spin' : ''}`} />
-              Retry
-            </button>
-          </div>
-        )}
+        <button
+          type="button"
+          onClick={() => void loadData()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink-soft hover:bg-surface-tint disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh Floor
+        </button>
+      </div>
 
-        {/* 7 Table Cards */}
-        {loadingData && tables.length === 0 ? (
-          <div className="rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] py-12 text-center text-xs text-[#6E4B37]">
-            Loading cafe tables...
-          </div>
-        ) : (
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
-          {tables.map((table) => {
-            const statusStyle =
-              table.status === 'available'
-                ? {
-                    card: 'border-[#15803D]/40 bg-[#ECFDF3]',
-                    text: 'text-[#15803D]',
-                    label: 'Available',
-                    Icon: CheckCircle2,
-                  }
-                : table.status === 'billing_pending'
-                ? {
-                    card: 'border-[#C2410C]/50 bg-[#FFF7ED]',
-                    text: 'text-[#C2410C]',
-                    label: 'Billing Pending',
-                    Icon: Clock,
-                  }
-                : {
-                    card: 'border-[#B91C1C]/45 bg-[#FEF2F2]',
-                    text: 'text-[#B91C1C]',
-                    label: 'Occupied',
-                    Icon: Utensils,
-                  };
+      {error && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-700">
+          {notice}
+        </div>
+      )}
 
-            const StatusIcon = statusStyle.Icon;
+      {/* Visual Tables Grid */}
+      {loading && tables.length === 0 ? (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          {Array.from({ length: 9 }).map((_, i) => (
+            <div key={i} className="h-44 animate-pulse rounded-lg border border-line bg-surface" />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          {filteredTables.map((table) => {
+            const isOccupied = Boolean(table.currentOrder);
+            const isBilling = table.status === 'billing_pending';
+            const isReserved = table.status === 'reserved';
+
+            const theme = isBilling
+              ? {
+                  card: 'border-amber-300 bg-amber-50/70',
+                  badge: 'text-amber-800',
+                  label: 'Bill Pending',
+                  Icon: Clock,
+                }
+              : isOccupied
+              ? {
+                  card: 'border-brand-border bg-brand-soft/60',
+                  badge: 'text-brand',
+                  label: 'Occupied',
+                  Icon: Utensils,
+                }
+              : isReserved
+              ? {
+                  card: 'border-line-strong bg-surface-alt',
+                  badge: 'text-ink-soft',
+                  label: 'Reserved',
+                  Icon: CalendarClock,
+                }
+              : {
+                  card: 'border-emerald-300/80 bg-surface',
+                  badge: 'text-emerald-700',
+                  label: 'Available',
+                  Icon: CheckCircle2,
+                };
+
+            const StatusIcon = theme.Icon;
+            const totalItems = table.currentOrder?.items.reduce((s, i) => s + i.quantity, 0) ?? 0;
 
             return (
-              <button
+              <div
                 key={table.id}
-                type="button"
-                onClick={() => openTable(table)}
-                className={`flex flex-col justify-between rounded-xl border p-4 text-left transition-all hover:shadow-md ${statusStyle.card}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => onProceedToBill?.(table)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onProceedToBill?.(table);
+                  }
+                }}
+                className={`flex cursor-pointer flex-col justify-between rounded-lg border p-4 transition-colors hover:border-brand ${theme.card}`}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <span className="font-serif text-lg font-bold text-[#1F140E]">
-                    {table.name}
-                  </span>
-                  <StatusIcon className={`h-4 w-4 shrink-0 ${statusStyle.text}`} />
-                </div>
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-base font-bold text-ink">{table.name}</h3>
+                      <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
+                        <Users className="h-3 w-3" />{' '}
+                        {/^\s*takeaway\b/i.test(table.name)
+                          ? 'Takeaway Counter'
+                          : `${table.capacity} seats`}
+                      </p>
+                    </div>
+                    <span className={`inline-flex items-center gap-1 text-xs font-semibold ${theme.badge}`}>
+                      <StatusIcon className="h-3.5 w-3.5" />
+                      {theme.label}
+                    </span>
+                  </div>
 
-                <div className="mt-3 space-y-1">
-                  <p className={`text-xs font-semibold ${statusStyle.text}`}>
-                    {statusStyle.label}
-                  </p>
                   {table.currentOrder ? (
-                    <>
-                      <p className="font-mono text-sm font-bold text-[#1F140E] tabular-nums">
-                        {formatINR(table.currentOrder.total)}
+                    <div className="mt-3 rounded-md border border-line bg-surface p-2.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-mono font-semibold text-ink-soft tabular-nums">
+                          {table.currentOrder.orderNumber}
+                        </span>
+                        <span className="font-mono text-sm font-bold text-ink tabular-nums">
+                          {formatINR(table.currentOrder.total)}
+                        </span>
+                      </div>
+                      {(table.currentOrder.customerName || table.currentOrder.customerPhone) && (
+                        <p className="mt-1 truncate text-[11px] font-medium text-ink-soft">
+                          {table.currentOrder.customerName || 'Guest'}
+                          {table.currentOrder.customerPhone ? ` · ${table.currentOrder.customerPhone}` : ''}
+                        </p>
+                      )}
+                      <p className="mt-1 truncate text-[11px] text-muted">
+                        {totalItems} {totalItems === 1 ? 'item' : 'items'} ·{' '}
+                        {table.currentOrder.items
+                          .slice(0, 2)
+                          .map((i) => `${i.productName} ×${i.quantity}`)
+                          .join(', ')}
+                        {table.currentOrder.items.length > 2 ? '…' : ''}
                       </p>
-                      <p className="text-[11px] text-[#5C4435]">
-                        {table.currentOrder.items.reduce((s, i) => s + i.quantity, 0)} items · Open Bill
+                      <p className="mt-1 text-[10px] font-semibold text-brand">
+                        Click card to open in Billing
                       </p>
-                    </>
+                    </div>
                   ) : (
-                    <p className="text-[11px] text-[#5C4435]">Tap to open table</p>
+                    <div className="mt-3 rounded-md border border-dashed border-line bg-surface-tint px-3 py-4 text-center text-xs text-muted">
+                      {isReserved ? 'Reserved for arriving guest' : 'Click to start new table order'}
+                    </div>
                   )}
                 </div>
-              </button>
+
+                {/* Action Buttons */}
+                <div
+                  className="mt-4 space-y-2 border-t border-line/80 pt-3"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {table.currentOrder ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onProceedToBill?.(table)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-2 text-xs font-semibold text-ink-soft hover:bg-surface-tint"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Open Billing
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openSettleModal(table)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md bg-brand px-2.5 py-2 text-xs font-semibold text-white hover:bg-brand-hover"
+                        >
+                          <Receipt className="h-3.5 w-3.5" />
+                          Generate Bill
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-1 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTransferSource(table);
+                            setTransferTargetId('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium text-muted hover:bg-surface hover:text-ink"
+                        >
+                          <ArrowRightLeft className="h-3 w-3" />
+                          Transfer
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMergeTarget(table);
+                            setMergeSourceId('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium text-muted hover:bg-surface hover:text-ink"
+                        >
+                          <GitMerge className="h-3 w-3" />
+                          Merge
+                        </button>
+                        {confirmClearId === table.id ? (
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busyTableId === table.id}
+                              onClick={() => void handleClearTable(table)}
+                              className="rounded bg-red-600 px-2 py-0.5 font-semibold text-white hover:bg-red-700"
+                            >
+                              Close
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearId(null)}
+                              className="rounded border border-line bg-surface px-1.5 py-0.5 text-muted"
+                            >
+                              No
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearId(table.id)}
+                            className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Close Table
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onProceedToBill?.(table)}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-md bg-brand px-3 py-2 text-xs font-semibold text-white hover:bg-brand-hover"
+                      >
+                        <Utensils className="h-3.5 w-3.5" />
+                        New Order
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyTableId === table.id}
+                        onClick={() => void handleToggleReserve(table)}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-line bg-surface px-3 py-2 text-xs font-semibold text-ink-soft hover:bg-surface-tint disabled:opacity-50"
+                      >
+                        <CalendarClock className="h-3.5 w-3.5" />
+                        {isReserved ? 'Unreserve' : 'Reserve'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
             );
           })}
         </div>
-        )}
-
-        {/* Pending Counter / Takeaway Bills saved from POS/Billing */}
-        {pendingBills.length > 0 && (
-          <div className="rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="font-serif text-base font-bold text-[#1F140E]">
-                  Pending Bills to Settle ({pendingBills.length})
-                </h3>
-                <p className="text-[11px] text-[#6E4B37]">
-                  Counter / takeaway bills saved from POS/Billing awaiting payment settlement
-                </p>
-              </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[#E2D6C3] text-[11px] font-semibold text-[#6E4B37]">
-                    <th className="py-2 pr-3">Bill #</th>
-                    <th className="py-2 pr-3">Time</th>
-                    <th className="py-2 pr-3">Customer</th>
-                    <th className="py-2 pr-3">Items</th>
-                    <th className="py-2 pr-3 text-right">Due Amount</th>
-                    <th className="py-2 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EFE7D8]">
-                  {pendingBills.map((b) => (
-                    <tr key={b.id} className="hover:bg-[#EFE7D8]/40">
-                      <td className="py-2.5 pr-3 font-mono font-semibold text-[#1F140E] tabular-nums">
-                        {b.billNumber}
-                      </td>
-                      <td className="py-2.5 pr-3 font-mono text-[#5C4435] tabular-nums whitespace-nowrap">
-                        {formatDateTimeIST(b.billedAt)}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        {b.customerName || b.customerPhone
-                          ? `${b.customerName || 'Guest'}${b.customerPhone ? ` · ${b.customerPhone}` : ''}`
-                          : 'Walk-in'}
-                      </td>
-                      <td className="py-2.5 pr-3 text-[#5C4435]">
-                        {b.items.map((it) => `${it.productName} ×${it.quantity}`).join(', ')}
-                      </td>
-                      <td className="py-2.5 pr-3 text-right font-mono font-bold text-[#C2410C] tabular-nums">
-                        {formatINR(b.outstandingAmount)}
-                      </td>
-                      <td className="py-2.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openSettleCounterBill(b)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B2314] px-3 py-1.5 text-xs font-semibold text-[#FCF9F2] hover:bg-[#2C1A10]"
-                        >
-                          <Printer className="h-3.5 w-3.5" />
-                          Settle Bill
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* Modal to Settle Pending Counter / Takeaway Bill */}
-        {settlingCounterBill && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F140E]/60 p-4 backdrop-blur-[2px]">
-            <div className="w-full max-w-md rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] p-5 shadow-2xl">
-              <div className="flex items-start justify-between border-b border-[#E2D6C3] pb-3">
-                <div>
-                  <h3 className="font-serif text-lg font-bold text-[#1F140E]">
-                    Settle Bill {settlingCounterBill.billNumber}
-                  </h3>
-                  <p className="text-xs text-[#6E4B37]">
-                    Balance Due:{' '}
-                    <span className="font-mono font-bold text-[#1F140E] tabular-nums">
-                      {formatINR(settlingCounterBill.outstandingAmount)}
-                    </span>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSettlingCounterBill(null)}
-                  className="rounded-lg p-1 text-[#5C4435] hover:bg-[#EFE7D8]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="mt-4 space-y-4">
-                {counterSettleError && (
-                  <div className="rounded-lg border border-[#B91C1C]/30 bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
-                    {counterSettleError}
-                  </div>
-                )}
-
-                <div>
-                  <p className="mb-1.5 text-xs font-semibold text-[#3B2314]">Payment Method</p>
-                  <div className="grid grid-cols-3 gap-2">
-                    {(
-                      [
-                        { id: 'cash', label: 'Cash' },
-                        { id: 'upi', label: 'UPI' },
-                        { id: 'split', label: 'Split' },
-                      ] as const
-                    ).map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          const due = Number(settlingCounterBill.outstandingAmount);
-                          setCounterPayMethod(m.id);
-                          if (m.id === 'cash') {
-                            setCounterCashAmt(due.toFixed(2));
-                            setCounterUpiAmt('0.00');
-                          } else if (m.id === 'upi') {
-                            setCounterCashAmt('0.00');
-                            setCounterUpiAmt(due.toFixed(2));
-                          } else {
-                            setCounterCashAmt('');
-                            setCounterUpiAmt(due.toFixed(2));
-                          }
-                        }}
-                        className={`rounded-lg border py-2 text-xs font-semibold transition-colors ${
-                          counterPayMethod === m.id
-                            ? 'border-[#3B2314] bg-[#3B2314] text-[#FCF9F2]'
-                            : 'border-[#D4C4AC] bg-white text-[#3B2314] hover:bg-[#EFE7D8]'
-                        }`}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {counterPayMethod === 'split' ? (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-[#5C4435]">
-                        Cash Amount (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={counterCashAmt}
-                        onChange={(e) => {
-                          const due = Number(settlingCounterBill.outstandingAmount);
-                          const c = Number(e.target.value || 0);
-                          setCounterCashAmt(e.target.value);
-                          setCounterUpiAmt(
-                            String(Math.max(0, Math.round((due - c) * 100) / 100))
-                          );
-                        }}
-                        className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs tabular-nums"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium text-[#5C4435]">
-                        UPI Amount (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={counterUpiAmt}
-                        onChange={(e) => setCounterUpiAmt(e.target.value)}
-                        className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs tabular-nums"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-[#5C4435]">
-                      Amount Received (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min="0.01"
-                      max={Number(settlingCounterBill.outstandingAmount)}
-                      step="0.01"
-                      value={counterPayMethod === 'cash' ? counterCashAmt : counterUpiAmt}
-                      onChange={(e) =>
-                        counterPayMethod === 'cash'
-                          ? setCounterCashAmt(e.target.value)
-                          : setCounterUpiAmt(e.target.value)
-                      }
-                      className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs tabular-nums"
-                    />
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  disabled={counterSettling}
-                  onClick={handleSettleCounterBill}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#3B2314] px-4 py-2.5 text-sm font-semibold text-[#FCF9F2] hover:bg-[#2C1A10] disabled:opacity-50"
-                >
-                  <Printer className="h-4 w-4" />
-                  {counterSettling ? 'Settling...' : 'Complete Payment & Print Bill'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeReceiptBill && settings && (
-          <BillReceiptModal
-            bill={activeReceiptBill}
-            settings={settings}
-            onClose={() => setActiveReceiptBill(null)}
-          />
-        )}
-      </div>
-    );
-  }
-
-  // ============================================================
-  // VIEW 2: DEDICATED SELECTED TABLE PAGE (ITEMS + PAYMENT AT BOTTOM)
-  // ============================================================
-  const tableStatusBadge =
-    selectedTable.status === 'available'
-      ? { text: 'Available', cls: 'text-[#15803D]' }
-      : selectedTable.status === 'billing_pending'
-      ? { text: 'Billing Pending', cls: 'text-[#C2410C]' }
-      : { text: 'Occupied', cls: 'text-[#B91C1C]' };
-
-  return (
-    <div className="mx-auto max-w-5xl space-y-5">
-      {/* Top Navigation Bar for Selected Table */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] px-5 py-3.5">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={closeTableView}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#C7B69D] bg-[#EFE7D8] px-3 py-1.5 text-xs font-semibold text-[#3B2314] transition-colors hover:bg-[#E2D6C3]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            All Tables
-          </button>
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="font-serif text-xl font-bold text-[#1F140E]">
-                {selectedTable.name}
-              </h2>
-              <span className={`text-xs font-semibold ${tableStatusBadge.cls}`}>
-                · {tableStatusBadge.text}
-              </span>
-            </div>
-            <p className="text-[11px] text-[#6E4B37]">
-              {selectedTable.currentOrder
-                ? `Order ${selectedTable.currentOrder.orderNumber} · Served by ${selectedServerName}`
-                : 'No items added yet'}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Table Transfer */}
-          {selectedTable.currentOrder && availableTargets.length > 0 && (
-            <div className="flex items-center gap-1.5">
-              <select
-                value={transferTargetId}
-                onChange={(e) =>
-                  setTransferTargetId(e.target.value ? Number(e.target.value) : '')
-                }
-                className="rounded-lg border border-[#D4C4AC] bg-white px-2.5 py-1.5 text-xs text-[#1F140E]"
-              >
-                <option value="">Transfer to...</option>
-                {availableTargets.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-              {transferTargetId && (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={handleTransfer}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#3B2314] px-2.5 py-1.5 text-xs font-semibold text-[#FCF9F2]"
-                >
-                  <ArrowRightLeft className="h-3 w-3" />
-                  Move
-                </button>
-              )}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowMenuCatalog((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#C7B69D] bg-white px-3 py-1.5 text-xs font-semibold text-[#3B2314] hover:bg-[#EFE7D8]"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {showMenuCatalog ? 'Hide Menu' : 'Add Items'}
-          </button>
-        </div>
-      </div>
-
-      {feedback && (
-        <div className="rounded-lg border border-[#15803D]/30 bg-[#ECFDF3] px-4 py-2.5 text-xs font-medium text-[#15803D]">
-          {feedback}
-        </div>
       )}
 
-      {billError && (
-        <div className="rounded-lg border border-[#B91C1C]/30 bg-[#FEF2F2] px-4 py-2.5 text-xs font-medium text-[#991B1B]">
-          {billError}
-        </div>
-      )}
-
-      {/* Optional Inline Menu Catalog (Expandable or Auto-open when table is empty) */}
-      {showMenuCatalog && (
-        <div className="rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] p-5">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-            <h3 className="font-serif text-base font-bold text-[#1F140E]">
-              Add Items to {selectedTable.name}
-            </h3>
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#8A6A56]" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search menu..."
-                className="w-full rounded-lg border border-[#D4C4AC] bg-white py-1.5 pl-8 pr-3 text-xs text-[#1F140E] outline-none focus:border-[#3B2314]"
-              />
+      {/* Pending Counter / Takeaway Bills Awaiting Settlement */}
+      {pendingBills.length > 0 && (
+        <div className="rounded-lg border border-line bg-surface p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-ink">
+                Pending Counter &amp; Takeaway Bills ({pendingBills.length})
+              </h3>
+              <p className="text-xs text-muted">
+                Saved orders awaiting payment settlement
+              </p>
             </div>
           </div>
-
-          <div className="mb-3 flex flex-wrap gap-1.5">
-            <button
-              type="button"
-              onClick={() => setActiveCategory('all')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                activeCategory === 'all'
-                  ? 'bg-[#3B2314] text-[#FCF9F2]'
-                  : 'bg-[#EFE7D8] text-[#3B2314] hover:bg-[#E2D6C3]'
-              }`}
-            >
-              All Items
-            </button>
-            {categories.map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setActiveCategory(cat.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                  activeCategory === cat.id
-                    ? 'bg-[#3B2314] text-[#FCF9F2]'
-                    : 'bg-[#EFE7D8] text-[#3B2314] hover:bg-[#E2D6C3]'
-                }`}
-              >
-                {cat.name}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid max-h-64 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
-            {loadingData && products.length === 0 ? (
-              <div className="col-span-full py-8 text-center text-xs text-[#6E4B37]">
-                Loading menu items...
-              </div>
-            ) : filteredProducts.length === 0 ? (
-              <div className="col-span-full space-y-2 py-8 text-center text-xs text-[#6E4B37]">
-                <p>
-                  {products.length === 0
-                    ? 'Menu items could not be loaded.'
-                    : 'No menu items match your filter.'}
-                </p>
-                {products.length === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => void loadData()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#C7B69D] bg-white px-3 py-1.5 font-semibold text-[#3B2314] hover:bg-[#EFE7D8]"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Retry Menu
-                  </button>
-                )}
-              </div>
-            ) : (
-              filteredProducts.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => addProduct(p)}
-                  className="flex items-center justify-between rounded-lg border border-[#E2D6C3] bg-white p-2.5 text-left transition-colors hover:border-[#3B2314]"
-                >
-                  <span className="truncate pr-2 text-xs font-semibold text-[#1F140E]">
-                    {p.name}
-                  </span>
-                  <span className="shrink-0 font-mono text-xs font-bold text-[#3B2314] tabular-nums">
-                    {formatINR(p.price)}
-                  </span>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Bill Items Card */}
-      <div className="rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#E2D6C3] pb-3">
-          <h3 className="font-serif text-lg font-bold text-[#1F140E]">
-            {selectedTable.name} — Bill Items ({draftItems.reduce((s, i) => s + i.quantity, 0)})
-          </h3>
-          <div className="flex items-center gap-2 text-xs">
-            <span className="text-[#6E4B37]">Billed By:</span>
-            <select
-              value={selectedEmployeeId}
-              onChange={(e) =>
-                setSelectedEmployeeId(e.target.value ? Number(e.target.value) : '')
-              }
-              className="rounded-lg border border-[#D4C4AC] bg-white px-2.5 py-1.5 text-xs text-[#1F140E]"
-            >
-              <option value="">{actor?.name}</option>
-              {employees.map((emp) => (
-                <option key={emp.id} value={emp.id}>
-                  {emp.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        {draftItems.length === 0 ? (
-          <p className="py-10 text-center text-xs text-[#6E4B37]">
-            No items on {selectedTable.name} yet. Add items above or save items from POS / Billing.
-          </p>
-        ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-[#E2D6C3] text-[11px] font-semibold text-[#6E4B37]">
-                  <th className="py-2 pr-3">Item</th>
-                  <th className="py-2 pr-3 text-right">Rate</th>
-                  <th className="py-2 pr-3 text-center">Quantity</th>
-                  <th className="py-2 pr-3 text-right">Tax</th>
-                  <th className="py-2 pr-3 text-right">Amount</th>
-                  <th className="py-2 text-right">Remove</th>
+                <tr className="border-b border-line bg-surface-tint text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  <th className="px-3 py-2.5">Bill #</th>
+                  <th className="px-3 py-2.5">Time</th>
+                  <th className="px-3 py-2.5">Customer</th>
+                  <th className="px-3 py-2.5">Items</th>
+                  <th className="px-3 py-2.5 text-right">Due Amount</th>
+                  <th className="px-3 py-2.5 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#EFE7D8]">
-                {draftItems.map((item, idx) => {
-                  const lineSub = Number(item.unitPrice) * item.quantity;
-                  const lineTax = taxEnabled ? lineSub * (Number(item.taxRate) / 100) : 0;
-                  return (
-                    <tr key={`${item.productId ?? item.productName}-${idx}`}>
-                      <td className="py-3 pr-3">
-                        <p className="text-sm font-semibold text-[#1F140E]">{item.productName}</p>
-                        {item.notes && (
-                          <p className="text-[11px] italic text-[#6E4B37]">Note: {item.notes}</p>
-                        )}
-                      </td>
-                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#5C4435]">
-                        {formatINR(item.unitPrice)}
-                      </td>
-                      <td className="py-3 pr-3">
-                        <div className="flex items-center justify-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => updateQty(idx, -1)}
-                            className="rounded border border-[#D4C4AC] bg-white p-1 text-[#3B2314] hover:bg-[#EFE7D8]"
-                          >
-                            <Minus className="h-3 w-3" />
-                          </button>
-                          <span className="w-6 text-center font-mono text-xs font-bold tabular-nums">
-                            {item.quantity}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => updateQty(idx, 1)}
-                            className="rounded border border-[#D4C4AC] bg-white p-1 text-[#3B2314] hover:bg-[#EFE7D8]"
-                          >
-                            <Plus className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </td>
-                      <td className="py-3 pr-3 text-right font-mono tabular-nums text-[#6E4B37]">
-                        {taxEnabled ? formatINR(lineTax) : '—'}
-                      </td>
-                      <td className="py-3 pr-3 text-right font-mono font-bold tabular-nums text-[#1F140E]">
-                        {formatINR(lineSub + lineTax)}
-                      </td>
-                      <td className="py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => removeItem(idx)}
-                          className="rounded p-1 text-[#B91C1C] hover:bg-[#FEF2F2]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
+              <tbody className="divide-y divide-line/60">
+                {pendingBills.map((b) => (
+                  <tr key={b.id} className="hover:bg-surface-tint">
+                    <td className="px-3 py-2.5 font-mono font-semibold text-ink tabular-nums">
+                      {b.billNumber}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-muted tabular-nums whitespace-nowrap">
+                      {formatDateTimeIST(b.billedAt)}
+                    </td>
+                    <td className="px-3 py-2.5 text-ink-soft">
+                      {b.customerName || b.customerPhone
+                        ? `${b.customerName || 'Guest'}${b.customerPhone ? ` · ${b.customerPhone}` : ''}`
+                        : 'Walk-in'}
+                    </td>
+                    <td className="px-3 py-2.5 text-muted">
+                      {b.items.map((it) => `${it.productName} ×${it.quantity}`).join(', ')}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono font-bold text-amber-700 tabular-nums">
+                      {formatINR(b.outstandingAmount)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => openSettleCounterBill(b)}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-hover"
+                      >
+                        <Printer className="h-3.5 w-3.5" />
+                        Settle Bill
+                      </button>
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
-        )}
-
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-          <input
-            type="text"
-            value={orderNotes}
-            onChange={(e) => setOrderNotes(e.target.value)}
-            placeholder="Table order note (optional)"
-            className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 text-xs text-[#1F140E] outline-none focus:border-[#3B2314] sm:max-w-md"
-          />
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => saveOrder('occupied')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#3B2314] bg-[#EFE7D8] px-4 py-2 text-xs font-semibold text-[#3B2314] hover:bg-[#E2D6C3] disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" />
-            Save Item Updates
-          </button>
         </div>
-      </div>
+      )}
 
-      {/* Bottom Section: Guest Loyalty, Totals & Payment Method */}
-      {draftItems.length > 0 && (
-        <div className="rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] p-5 space-y-5">
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            {/* Guest, Loyalty & Discount */}
-            <div className="space-y-3 text-xs lg:col-span-6">
-              <p className="font-serif text-base font-bold text-[#1F140E]">
-                Customer Details &amp; Loyalty
-              </p>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+      {/* Settle Table Bill Modal */}
+      {activeTable && activeTable.currentOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/65 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-line bg-surface shadow-xl">
+            <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-bold text-ink">
+                  Settle Bill — {activeTable.name}
+                </h3>
+                <p className="text-xs text-muted">
+                  Order {activeTable.currentOrder.orderNumber} · {activeItems.reduce((s, i) => s + i.quantity, 0)} items
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTableId(null)}
+                className="rounded-md p-1 text-subtle hover:bg-surface-alt hover:text-ink-soft"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+              {modalError && (
+                <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-700">
+                  {modalError}
+                </div>
+              )}
+
+              {/* Order Items Summary */}
+              <div className="rounded-md border border-line">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-line bg-surface-tint text-[11px] font-semibold text-muted">
+                      <th className="px-3 py-2">Item</th>
+                      <th className="px-3 py-2 text-right">Qty</th>
+                      <th className="px-3 py-2 text-right">Rate</th>
+                      <th className="px-3 py-2 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line/60">
+                    {activeItems.map((it, idx) => (
+                      <tr key={idx}>
+                        <td className="px-3 py-2 font-medium text-ink">
+                          {it.productName}
+                          {it.notes && <span className="block text-[11px] text-muted">{it.notes}</span>}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums">{it.quantity}</td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums">{formatINR(it.unitPrice)}</td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums">
+                          {formatINR(Number(it.unitPrice) * it.quantity)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Customer & Staff & Discount */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-[11px] font-semibold text-[#5C4435]">
-                    Contact Number
-                  </label>
+                  <label className="mb-1 block font-semibold text-ink-soft">Customer Phone</label>
                   <input
                     type="tel"
                     value={customerPhone}
@@ -1120,373 +810,468 @@ export function TablesPage(_props: TablesPageProps) {
                       const val = e.target.value;
                       setCustomerPhone(val);
                       const exact = customers.find((c) => c.phone.trim() === val.trim());
-                      if (exact && !customerName.trim()) {
-                        setCustomerName(exact.name);
-                      }
+                      if (exact && !customerName.trim()) setCustomerName(exact.name);
                     }}
-                    placeholder="e.g. 9876543210"
-                    className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs outline-none focus:border-[#3B2314]"
+                    placeholder="Optional 10-digit phone"
+                    className="w-full rounded-md border border-line px-3 py-2 font-mono text-xs outline-none focus:border-brand"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-semibold text-[#5C4435]">
-                    Customer Name
-                  </label>
+                  <label className="mb-1 block font-semibold text-ink-soft">Customer Name</label>
                   <input
                     type="text"
                     value={customerName}
                     onChange={(e) => setCustomerName(e.target.value)}
-                    placeholder="e.g. Aarav Mehta"
-                    className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 text-xs outline-none focus:border-[#3B2314]"
+                    placeholder="Guest name"
+                    className="w-full rounded-md border border-line px-3 py-2 text-xs outline-none focus:border-brand"
                   />
                 </div>
+                <div>
+                  <label className="mb-1 block font-semibold text-ink-soft">Billed By</label>
+                  <select
+                    value={selectedEmployeeId}
+                    onChange={(e) => setSelectedEmployeeId(e.target.value ? Number(e.target.value) : '')}
+                    className="w-full rounded-md border border-line bg-surface px-3 py-2 text-xs"
+                  >
+                    <option value="">{actor?.name}</option>
+                    {employees.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {canDiscount && (
+                  <div>
+                    <label className="mb-1 block font-semibold text-ink-soft">Discount (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max={activeSubtotal}
+                      step="0.01"
+                      value={discountAmount}
+                      onChange={(e) => setDiscountAmount(e.target.value)}
+                      className="w-full rounded-md border border-line px-3 py-2 font-mono text-xs tabular-nums outline-none focus:border-brand"
+                    />
+                  </div>
+                )}
               </div>
 
-              {customerSuggestions.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {customerSuggestions.map((c) => (
+              {/* Payment Mode */}
+              <div>
+                <p className="mb-1.5 font-semibold text-ink-soft">Payment Mode</p>
+                <div className="grid grid-cols-5 gap-2">
+                  {(
+                    [
+                      { id: 'cash', label: 'Cash' },
+                      { id: 'upi', label: 'UPI' },
+                      { id: 'card', label: 'Card' },
+                      { id: 'split', label: 'Split' },
+                      { id: 'credit', label: 'Due' },
+                    ] as const
+                  ).map((m) => (
                     <button
-                      key={c.id}
+                      key={m.id}
                       type="button"
                       onClick={() => {
-                        setCustomerPhone(c.phone);
-                        setCustomerName(c.name);
+                        setPaymentMethod(m.id);
+                        if (m.id === 'split') {
+                          setCashAmount('');
+                          setUpiAmount(activeTotal.toFixed(2));
+                          setCardAmount('0');
+                        }
                       }}
-                      className="rounded border border-[#D4C4AC] bg-[#EFE7D8] px-2.5 py-1 text-[11px] font-medium text-[#3B2314] hover:bg-[#E2D6C3]"
+                      className={`rounded-md border py-2 font-semibold transition-colors ${
+                        paymentMethod === m.id
+                          ? 'border-brand bg-brand text-white'
+                          : 'border-line bg-surface text-ink-soft hover:bg-surface-tint'
+                      }`}
                     >
-                      {c.name} · <span className="font-mono">{c.phone}</span> ({c.pointsBalance} pts)
+                      {m.label}
                     </button>
                   ))}
                 </div>
-              )}
 
-              {matchedCustomer && (
-                <div className="space-y-1.5 rounded-lg border border-[#C7B69D] bg-[#EFE7D8]/70 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-[#3B2314]">
-                      <Award className="h-3.5 w-3.5 text-[#6E4B37]" />
-                      {matchedCustomer.name}
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                          matchedCustomer.visitsCount >= 3
-                            ? 'bg-[#ECFDF3] text-[#15803D]'
-                            : 'bg-white text-[#6E4B37]'
-                        }`}
-                      >
-                        {matchedCustomer.visitsCount >= 3 ? 'Regular' : 'Non-Regular'} ({matchedCustomer.visitsCount} visits)
-                      </span>
-                    </span>
-                    {loyaltyEnabled && (
-                      <span className="font-mono text-[11px] font-semibold text-[#3B2314] tabular-nums">
-                        {matchedCustomer.pointsBalance} pts
-                        {grandTotal >= loyaltyMinBillAmount && loyaltyPointsPerBill > 0
-                          ? ` (+${loyaltyPointsPerBill} pts)`
-                          : ''}
-                      </span>
-                    )}
+                {paymentMethod === 'split' && (
+                  <div className="mt-3 grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-muted">Cash (₹)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={cashAmount}
+                        onChange={(e) => {
+                          const c = Number(e.target.value || 0);
+                          setCashAmount(e.target.value);
+                          setUpiAmount(String(Math.max(0, Math.round((activeTotal - c - Number(cardAmount || 0)) * 100) / 100)));
+                        }}
+                        className="w-full rounded-md border border-line px-2.5 py-1.5 font-mono tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-muted">UPI (₹)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={upiAmount}
+                        onChange={(e) => setUpiAmount(e.target.value)}
+                        className="w-full rounded-md border border-line px-2.5 py-1.5 font-mono tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-muted">Card (₹)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={cardAmount}
+                        onChange={(e) => setCardAmount(e.target.value)}
+                        className="w-full rounded-md border border-line px-2.5 py-1.5 font-mono tabular-nums"
+                      />
+                    </div>
                   </div>
-                  <div className="grid grid-cols-1 gap-1 border-t border-[#D4C4AC]/70 pt-1.5 text-[11px] text-[#5C4435] sm:grid-cols-2">
-                    <p>
-                      <span className="font-semibold text-[#3B2314]">Favourite Food:</span>{' '}
-                      {matchedCustomer.favouriteFood || 'First Visit'}
-                    </p>
-                    <p>
-                      <span className="font-semibold text-[#3B2314]">Last Ordered:</span>{' '}
-                      {matchedCustomer.lastOrderedFood || 'First Visit'}
-                    </p>
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
 
-              {canDiscount && (
-                <div className="flex items-center justify-between pt-1">
-                  <span className="font-medium text-[#5C4435]">Manual Discount (₹)</span>
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    value={discountAmount}
-                    onChange={(e) => setDiscountAmount(e.target.value)}
-                    className="w-28 rounded-lg border border-[#D4C4AC] bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums"
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* Bill Totals Summary */}
-            <div className="flex flex-col justify-center rounded-lg bg-[#EFE7D8]/70 p-4 text-xs lg:col-span-6">
-              <div className="space-y-1.5">
-                <div className="flex justify-between text-[#5C4435]">
+              {/* Totals Summary */}
+              <div className="space-y-1 rounded-md border border-line bg-surface-tint p-3">
+                <div className="flex justify-between text-muted">
                   <span>Subtotal</span>
-                  <span className="font-mono tabular-nums">{formatINR(subtotal)}</span>
+                  <span className="font-mono tabular-nums">{formatINR(activeSubtotal)}</span>
                 </div>
                 {parsedDiscount > 0 && (
-                  <div className="flex justify-between text-[#15803D]">
+                  <div className="flex justify-between text-emerald-700">
                     <span>Discount</span>
                     <span className="font-mono tabular-nums">-{formatINR(parsedDiscount)}</span>
                   </div>
                 )}
                 {taxEnabled && (
-                  <div className="flex justify-between text-[#5C4435]">
+                  <div className="flex justify-between text-muted">
                     <span>{settings?.taxLabel || 'GST'}</span>
-                    <span className="font-mono tabular-nums">{formatINR(taxAmount)}</span>
+                    <span className="font-mono tabular-nums">{formatINR(activeTax)}</span>
                   </div>
                 )}
-                <div className="flex justify-between border-t border-[#D4C4AC] pt-2 text-lg font-bold text-[#1F140E]">
-                  <span>Grand Total</span>
-                  <span className="font-mono tabular-nums">{formatINR(grandTotal)}</span>
-                </div>
-                {estimatedEarnedPoints > 0 && (
-                  <div className="flex justify-between pt-0.5 text-[11px] font-medium text-[#15803D]">
-                    <span>Loyalty Points Earned</span>
-                    <span className="font-mono font-semibold tabular-nums">
-                      +{estimatedEarnedPoints} pts
-                    </span>
+                {activeExtraCharges > 0 && (
+                  <div className="flex justify-between text-muted">
+                    <span>Extra Charges</span>
+                    <span className="font-mono tabular-nums">+{formatINR(activeExtraCharges)}</span>
                   </div>
                 )}
-              </div>
-            </div>
-          </div>
-
-          {/* Payment Method Directly at the Bottom */}
-          <div className="border-t border-[#E2D6C3] pt-4">
-            <p className="mb-2 text-sm font-bold text-[#1F140E]">Payment Method</p>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {(
-                [
-                  { id: 'cash', label: 'Cash' },
-                  { id: 'upi', label: 'UPI' },
-                  { id: 'split', label: 'Split (Cash + UPI)' },
-                  { id: 'credit', label: 'Credit / Pay Later' },
-                ] as const
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setPaymentMethod(m.id)}
-                  className={`rounded-lg border py-2.5 text-xs font-semibold transition-colors ${
-                    paymentMethod === m.id
-                      ? 'border-[#3B2314] bg-[#3B2314] text-[#FCF9F2]'
-                      : 'border-[#D4C4AC] bg-white text-[#3B2314] hover:bg-[#EFE7D8]'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-
-            {paymentMethod === 'split' && (
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#5C4435]">
-                    Cash Amount (₹)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={cashAmount}
-                    onChange={(e) => {
-                      const c = Number(e.target.value || 0);
-                      setCashAmount(e.target.value);
-                      setUpiAmount(String(Math.max(0, Math.round((grandTotal - c) * 100) / 100)));
-                    }}
-                    placeholder="0.00"
-                    className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#5C4435]">
-                    UPI Amount (₹)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={upiAmount}
-                    onChange={(e) => setUpiAmount(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs tabular-nums"
-                  />
+                <div className="flex justify-between border-t border-line pt-2 text-sm font-bold text-ink">
+                  <span>Payable Total</span>
+                  <span className="font-mono tabular-nums">{formatINR(activeTotal)}</span>
                 </div>
               </div>
-            )}
+            </div>
 
-            {(paymentMethod === 'cash' || paymentMethod === 'upi') && (
-              <div className="mt-3">
-                <label className="mb-1 block text-[11px] font-medium text-[#5C4435]">
-                  Amount Received (leave blank for full {formatINR(grandTotal)})
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  max={grandTotal}
-                  step="0.01"
-                  value={paymentMethod === 'cash' ? cashAmount : upiAmount}
-                  onChange={(e) =>
-                    paymentMethod === 'cash'
-                      ? setCashAmount(e.target.value)
-                      : setUpiAmount(e.target.value)
-                  }
-                  placeholder={`Full amount: ${grandTotal.toFixed(2)}`}
-                  className="w-full max-w-xs rounded-lg border border-[#D4C4AC] bg-white px-3 py-2 font-mono text-xs tabular-nums"
-                />
-              </div>
-            )}
-
-            <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
+            <div className="flex items-center justify-between gap-3 border-t border-line bg-surface-tint px-5 py-3.5">
               <button
                 type="button"
-                disabled={settlingBill}
-                onClick={handleCompleteAndPrintBill}
-                className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#3B2314] px-5 py-3 text-sm font-semibold text-[#FCF9F2] transition-colors hover:bg-[#2C1A10] disabled:opacity-50"
+                onClick={() => {
+                  const t = activeTable;
+                  setActiveTableId(null);
+                  onProceedToBill?.(t);
+                }}
+                className="rounded-md border border-line bg-surface px-4 py-2 text-xs font-semibold text-ink-soft hover:bg-surface-alt"
               >
-                <Printer className="h-4 w-4" />
-                {settlingBill
-                  ? 'Completing Bill...'
-                  : `Complete Payment (${formatINR(grandTotal)}) & Print Bill`}
+                Edit Items in POS
               </button>
               <button
                 type="button"
-                disabled={saving || settlingBill}
-                onClick={handlePrintDraftBill}
-                className="flex items-center justify-center gap-2 rounded-lg border border-[#C7B69D] bg-white px-4 py-3 text-xs font-semibold text-[#3B2314] transition-colors hover:bg-[#EFE7D8] disabled:opacity-50"
+                disabled={settling}
+                onClick={() => void handleSettleTableBill()}
+                className="inline-flex items-center gap-2 rounded-md bg-brand px-5 py-2 text-xs font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
               >
                 <Printer className="h-3.5 w-3.5" />
-                Print Check (Billing Pending)
+                {settling ? 'Generating Bill...' : 'Complete Payment & Print Bill'}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Hidden Thermal Check Template for Print Check button (when settled receipt modal is not open) */}
-      {!activeReceiptBill && settings && (
-        <div className="hidden print:block">
-          <div
-            id="printable-bill"
-            data-paper-width={settings.printerPaperWidth || '80mm'}
-            className="mx-auto w-full max-w-[320px] bg-white p-4 text-[#1F140E]"
-          >
-            <div className="text-center">
-              {settings.showLogoOnBill && settings.logoUrl && (
-                <img
-                  src={settings.logoUrl}
-                  alt={settings.cafeName}
-                  referrerPolicy="no-referrer"
-                  className="mx-auto mb-2 h-12 w-auto max-w-[180px] rounded-md object-contain"
-                />
-              )}
-              <h4 className="font-serif text-lg font-bold">{settings.cafeName}</h4>
-              <p className="text-[10px] font-medium text-[#5C4435]">
-                {settings.tagline || 'A Cozy Kingdom of Flavors'}
-              </p>
-              {settings.address && <p className="mt-0.5 text-[10px]">{settings.address}</p>}
-              {settings.phone && <p className="text-[10px]">Ph: {settings.phone}</p>}
+      {/* Transfer Table Modal */}
+      {transferSource && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/65 p-4">
+          <div className="w-full max-w-sm rounded-lg border border-line bg-surface p-5 shadow-xl">
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h3 className="text-sm font-bold text-ink">
+                Transfer Order — {transferSource.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTransferSource(null)}
+                className="rounded p-1 text-subtle hover:bg-surface-alt"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-            <div className="my-2 border-t border-dashed border-[#000]" />
-            <div className="space-y-0.5 text-xs">
-              <div className="flex justify-between">
-                <span>Table:</span>
-                <span className="font-bold">{selectedTable.name}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Date:</span>
-                <span>
-                  {formatDateIST(new Date().toISOString())}, {formatTimeIST(new Date().toISOString())}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span>Server:</span>
-                <span>{selectedServerName}</span>
-              </div>
-              {(customerName.trim() || matchedCustomer?.name) && (
-                <div className="flex justify-between">
-                  <span>Customer:</span>
-                  <span className="font-medium">{customerName.trim() || matchedCustomer?.name}</span>
-                </div>
-              )}
-              {trimmedPhone && (
-                <div className="flex justify-between">
-                  <span>Contact:</span>
-                  <span className="font-mono">{trimmedPhone}</span>
-                </div>
-              )}
-            </div>
-            <div className="my-2 border-t border-dashed border-[#000]" />
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-[#000] text-[11px]">
-                  <th className="pb-1 text-left">Item</th>
-                  <th className="pb-1 text-right">Qty</th>
-                  <th className="pb-1 text-right">Amt</th>
-                </tr>
-              </thead>
-              <tbody>
-                {draftItems.map((it, idx) => (
-                  <tr key={`${it.productId ?? it.productName}-${idx}`}>
-                    <td className="py-1 pr-2">{it.productName}</td>
-                    <td className="py-1 text-right font-mono">{it.quantity}</td>
-                    <td className="py-1 text-right font-mono">
-                      {(Number(it.unitPrice) * it.quantity).toFixed(2)}
-                    </td>
-                  </tr>
+            <div className="mt-4 space-y-3 text-xs">
+              <label className="block font-semibold text-ink-soft">
+                Select Available Target Table
+              </label>
+              <select
+                value={transferTargetId}
+                onChange={(e) => setTransferTargetId(e.target.value ? Number(e.target.value) : '')}
+                className="w-full rounded-md border border-line bg-surface px-3 py-2"
+              >
+                <option value="">Choose table...</option>
+                {availableTargets.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({/^\s*takeaway\b/i.test(t.name) ? 'Takeaway' : `${t.capacity} seats`})
+                  </option>
                 ))}
-              </tbody>
-            </table>
-            <div className="my-2 border-t border-dashed border-[#000]" />
-            <div className="space-y-0.5 text-xs">
-              <div className="flex justify-between">
-                <span>Subtotal</span>
-                <span>{formatINR(subtotal)}</span>
-              </div>
-              {taxEnabled && (
-                <div className="flex justify-between">
-                  <span>{settings.taxLabel || 'GST'}</span>
-                  <span>{formatINR(taxAmount)}</span>
-                </div>
+              </select>
+              {availableTargets.length === 0 && (
+                <p className="text-[11px] text-amber-700">No empty tables available right now.</p>
               )}
-              <div className="flex justify-between border-t border-[#000] pt-1 font-bold">
-                <span>Total</span>
-                <span>{formatINR(grandTotal)}</span>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setTransferSource(null)}
+                  className="rounded-md border border-line px-3 py-1.5 font-semibold text-ink-soft"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!transferTargetId || busyTableId === transferSource.id}
+                  onClick={() => void handleTransferSubmit()}
+                  className="rounded-md bg-brand px-4 py-1.5 font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+                >
+                  Transfer Order
+                </button>
               </div>
             </div>
-            {(matchedCustomer || trimmedPhone || customerName.trim()) && (
-              <>
-                <div className="my-2 border-t border-dashed border-[#000]" />
-                <div className="space-y-0.5 text-[10px]">
-                  <p className="font-bold">Customer Taste History</p>
-                  <div className="flex justify-between gap-2">
-                    <span>Favourite Food:</span>
-                    <span className="text-right font-medium">
-                      {matchedCustomer?.favouriteFood || 'First Visit'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span>Last Ordered:</span>
-                    <span className="text-right font-medium">
-                      {matchedCustomer?.lastOrderedFood || 'First Visit'}
-                    </span>
-                  </div>
-                </div>
-              </>
-            )}
-            <div className="my-2 border-t border-dashed border-[#000]" />
-            <p className="text-center text-[10px]">
-              {settings.billFooterNote || 'Kiaan · Warm Bites. Cozy Vibes.'}
-            </p>
           </div>
         </div>
       )}
 
-      {/* Official Settled Bill Receipt Modal (Print & PDF) */}
+      {/* Merge Tables Modal */}
+      {mergeTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/65 p-4">
+          <div className="w-full max-w-sm rounded-lg border border-line bg-surface p-5 shadow-xl">
+            <div className="flex items-center justify-between border-b border-line pb-3">
+              <h3 className="text-sm font-bold text-ink">
+                Merge Table into {mergeTarget.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setMergeTarget(null)}
+                className="rounded p-1 text-subtle hover:bg-surface-alt"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3 text-xs">
+              <p className="text-muted">
+                Move all items from another active table into <strong>{mergeTarget.name}</strong> and mark the other table available.
+              </p>
+              <select
+                value={mergeSourceId}
+                onChange={(e) => setMergeSourceId(e.target.value ? Number(e.target.value) : '')}
+                className="w-full rounded-md border border-line bg-surface px-3 py-2"
+              >
+                <option value="">Select occupied table to merge...</option>
+                {occupiedSources.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({formatINR(t.currentOrder?.total ?? 0)})
+                  </option>
+                ))}
+              </select>
+              {occupiedSources.length === 0 && (
+                <p className="text-[11px] text-amber-700">No other occupied tables to merge.</p>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setMergeTarget(null)}
+                  className="rounded-md border border-line px-3 py-1.5 font-semibold text-ink-soft"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!mergeSourceId || busyTableId === mergeTarget.id}
+                  onClick={() => void handleMergeSubmit()}
+                  className="rounded-md bg-brand px-4 py-1.5 font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+                >
+                  Merge Tables
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Settle Pending Counter Bill Modal */}
+      {settlingCounterBill && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/65 p-4">
+          <div className="w-full max-w-md rounded-lg border border-line bg-surface p-5 shadow-xl">
+            <div className="flex items-start justify-between border-b border-line pb-3">
+              <div>
+                <h3 className="text-base font-bold text-ink">
+                  Settle Bill {settlingCounterBill.billNumber}
+                </h3>
+                <p className="text-xs text-muted">
+                  Balance Due:{' '}
+                  <span className="font-mono font-bold text-ink tabular-nums">
+                    {formatINR(settlingCounterBill.outstandingAmount)}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettlingCounterBill(null)}
+                className="rounded p-1 text-subtle hover:bg-surface-alt"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-4 text-xs">
+              {counterError && (
+                <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-red-700">
+                  {counterError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-4 gap-2">
+                {(
+                  [
+                    { id: 'cash', label: 'Cash' },
+                    { id: 'upi', label: 'UPI' },
+                    { id: 'card', label: 'Card' },
+                    { id: 'split', label: 'Split' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      const due = Number(settlingCounterBill.outstandingAmount);
+                      setCounterPayMethod(m.id);
+                      if (m.id === 'cash') {
+                        setCounterCashAmt(due.toFixed(2));
+                        setCounterUpiAmt('0');
+                        setCounterCardAmt('0');
+                      } else if (m.id === 'upi') {
+                        setCounterCashAmt('0');
+                        setCounterUpiAmt(due.toFixed(2));
+                        setCounterCardAmt('0');
+                      } else if (m.id === 'card') {
+                        setCounterCashAmt('0');
+                        setCounterUpiAmt('0');
+                        setCounterCardAmt(due.toFixed(2));
+                      } else {
+                        setCounterCashAmt('');
+                        setCounterUpiAmt(due.toFixed(2));
+                        setCounterCardAmt('0');
+                      }
+                    }}
+                    className={`rounded-md border py-2 font-semibold ${
+                      counterPayMethod === m.id
+                        ? 'border-brand bg-brand text-white'
+                        : 'border-line bg-surface text-ink-soft hover:bg-surface-tint'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              {counterPayMethod === 'split' ? (
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted">Cash (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={counterCashAmt}
+                      onChange={(e) => {
+                        const due = Number(settlingCounterBill.outstandingAmount);
+                        const c = Number(e.target.value || 0);
+                        setCounterCashAmt(e.target.value);
+                        setCounterUpiAmt(String(Math.max(0, Math.round((due - c - Number(counterCardAmt || 0)) * 100) / 100)));
+                      }}
+                      className="w-full rounded-md border border-line px-2.5 py-2 font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted">UPI (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={counterUpiAmt}
+                      onChange={(e) => setCounterUpiAmt(e.target.value)}
+                      className="w-full rounded-md border border-line px-2.5 py-2 font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-muted">Card (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={counterCardAmt}
+                      onChange={(e) => setCounterCardAmt(e.target.value)}
+                      className="w-full rounded-md border border-line px-2.5 py-2 font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <label className="mb-1 block font-semibold text-ink-soft">
+                    Amount Received (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    max={Number(settlingCounterBill.outstandingAmount)}
+                    step="0.01"
+                    value={
+                      counterPayMethod === 'cash'
+                        ? counterCashAmt
+                        : counterPayMethod === 'upi'
+                        ? counterUpiAmt
+                        : counterCardAmt
+                    }
+                    onChange={(e) => {
+                      if (counterPayMethod === 'cash') setCounterCashAmt(e.target.value);
+                      else if (counterPayMethod === 'upi') setCounterUpiAmt(e.target.value);
+                      else setCounterCardAmt(e.target.value);
+                    }}
+                    className="w-full rounded-md border border-line px-3 py-2 font-mono tabular-nums"
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={counterSettling}
+                onClick={() => void handleSettleCounterBill()}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-brand px-4 py-2.5 font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+              >
+                <Printer className="h-4 w-4" />
+                {counterSettling ? 'Settling...' : 'Complete Payment & Print Bill'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {activeReceiptBill && settings && (
         <BillReceiptModal
           bill={activeReceiptBill}
           settings={settings}
+          autoPrint={autoPrintReceipt}
           onClose={() => {
             setActiveReceiptBill(null);
-            setSelectedTableId(null);
+            setAutoPrintReceipt(false);
           }}
         />
       )}

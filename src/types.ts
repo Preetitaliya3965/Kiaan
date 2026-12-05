@@ -1,18 +1,10 @@
 export type NavSection =
-  | 'dashboard'
+  | 'billing'
   | 'tables'
-  | 'pos'
-  | 'daily_reports'
+  | 'orders'
   | 'purchase'
-  | 'sale_outstanding'
-  | 'purchase_outstanding'
-  | 'financial_reports'
-  | 'loyalty'
-  | 'employees'
-  | 'members'
-  | 'menu'
-  | 'print_settings'
-  | 'settings';
+  | 'configuration'
+  | 'reports';
 
 export interface EmployeePermissions {
   canDiscount: boolean;
@@ -41,6 +33,7 @@ export interface CafeSettings {
   phone: string;
   email: string;
   gstin: string;
+  fssaiNumber?: string;
   logoUrl: string;
   defaultTaxRate: string;
   taxEnabled: boolean;
@@ -63,15 +56,47 @@ export interface MenuCategory {
   active: boolean;
 }
 
+export interface ProductVariant {
+  name: string;
+  price: number;
+}
+
+export interface ProductAddon {
+  name: string;
+  price: number;
+}
+
 export interface Product {
   id: number;
   categoryId: number | null;
   name: string;
+  shortCode?: string;
   description: string;
+  imageUrl?: string;
   price: string;
   taxRate: string;
   isVeg: boolean;
+  isFavorite?: boolean;
   available: boolean;
+  variants?: ProductVariant[];
+  addons?: ProductAddon[];
+  trackInventory?: boolean;
+  stockQuantity?: string;
+  lowStockThreshold?: string;
+  unit?: string;
+}
+
+export interface Offer {
+  id: number;
+  title: string;
+  code: string;
+  discountType: 'percent' | 'flat';
+  discountValue: string;
+  minOrderAmount: string;
+  maxDiscountAmount: string;
+  active: boolean;
+  description: string;
+  createdAt: string;
 }
 
 export interface OrderItem {
@@ -80,7 +105,10 @@ export interface OrderItem {
   productName: string;
   unitPrice: string;
   quantity: number;
+  discountAmount?: string | number;
   taxRate: string;
+  variantName?: string;
+  addonsJson?: ProductAddon[];
   notes: string;
 }
 
@@ -88,11 +116,28 @@ export interface ActiveOrder {
   id: number;
   orderNumber: string;
   tableId: number | null;
+  tableNumber?: number | null;
+  tableName?: string;
   orderType: string;
   employeeId: number | null;
   employeeName: string;
+  customerId?: number | null;
   customerName?: string;
   customerPhone?: string;
+  selectedOfferId?: number | null;
+  manualDiscount?: number;
+  itemDiscountAmount?: number;
+  billDiscountAmount?: number;
+  discountAmount?: number;
+  additionalCharges?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  paymentMethod?: 'cash' | 'upi' | 'card' | 'split' | 'credit';
+  paymentStatus?: 'unpaid' | 'partial' | 'paid';
+  billId?: number | null;
+  billNumber?: string;
+  kotCount?: number;
+  lastKotAt?: string | null;
   status: string;
   notes: string;
   items: OrderItem[];
@@ -108,7 +153,7 @@ export interface CafeTable {
   tableNumber: number;
   name: string;
   capacity: number;
-  status: 'available' | 'occupied' | 'billing_pending';
+  status: 'available' | 'occupied' | 'billing_pending' | 'reserved';
   currentOrderId: number | null;
   currentOrder: ActiveOrder | null;
   updatedAt: string;
@@ -121,6 +166,7 @@ export interface BillItem {
   productName: string;
   quantity: number;
   unitPrice: string;
+  discountAmount?: string;
   taxRate: string;
   taxAmount: string;
   lineTotal: string;
@@ -131,7 +177,7 @@ export interface PaymentRecord {
   id: number;
   billId: number;
   amount: string;
-  method: 'cash' | 'upi';
+  method: 'cash' | 'upi' | 'card';
   reference: string;
   collectedByEmployeeId: number | null;
   collectedByName: string;
@@ -143,6 +189,7 @@ export interface Bill {
   id: number;
   billNumber: string;
   orderId: number | null;
+  orderType?: string;
   tableId: number | null;
   tableName: string;
   customerId: number | null;
@@ -155,6 +202,7 @@ export interface Bill {
   loyaltyDiscountAmount: string;
   loyaltyPointsEarned: number;
   loyaltyPointsRedeemed: number;
+  additionalCharges?: string;
   customerPointsBalance?: number | null;
   customerFavouriteFood?: string | null;
   customerLastOrderFood?: string | null;
@@ -163,7 +211,7 @@ export interface Bill {
   paidAmount: string;
   outstandingAmount: string;
   refundAmount: string;
-  paymentMethod: 'cash' | 'upi' | 'split' | 'credit';
+  paymentMethod: 'cash' | 'upi' | 'card' | 'split' | 'credit';
   paymentStatus: 'paid' | 'partial' | 'unpaid';
   notes: string;
   billedAt: string;

@@ -12,11 +12,14 @@ import {
   expenses,
   loyaltyTransactions,
   menuCategories,
+  offers,
   orderItems,
   orders,
   otherIncomes,
   payments,
   products,
+  type ProductAddon,
+  type ProductVariant,
   purchasePayments,
   purchases,
   settings,
@@ -77,6 +80,45 @@ function parsePositiveId(raw: string): number | null {
   return n;
 }
 
+function sanitizeImageUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 3 * 1024 * 1024) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^https?:\/\/[^\s]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed;
+  }
+  return '';
+}
+
+function sanitizeVariants(raw: unknown): ProductVariant[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((v) => v && typeof v.name === 'string' && v.name.trim())
+    .map((v) => ({
+      name: String(v.name).trim().slice(0, 60),
+      price: Math.max(0, round2(Number(v.price || 0))),
+    }))
+    .slice(0, 20);
+}
+
+function sanitizeAddons(raw: unknown): ProductAddon[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((a) => a && typeof a.name === 'string' && a.name.trim())
+    .map((a) => ({
+      name: String(a.name).trim().slice(0, 60),
+      price: Math.max(0, round2(Number(a.price || 0))),
+    }))
+    .slice(0, 30);
+}
+
 async function getSettingsRow() {
   try {
     await ensureSeeded();
@@ -91,6 +133,7 @@ async function getSettingsRow() {
     phone: '+91 98765 43210',
     email: 'hello@kiaancafe.in',
     gstin: '',
+    fssaiNumber: '',
     logoUrl: '/src/assets/images/kiaan_logo.png',
     defaultTaxRate: '5.00',
     taxEnabled: true,
@@ -128,6 +171,7 @@ async function getSettingsRow() {
       billPrefix: settings.billPrefix,
       updatedAt: settings.updatedAt,
     };
+    if (sCols.has('fssai_number')) shape.fssaiNumber = settings.fssaiNumber;
     if (sCols.has('loyalty_enabled')) shape.loyaltyEnabled = settings.loyaltyEnabled;
     if (sCols.has('loyalty_points_per_bill')) shape.loyaltyPointsPerBill = settings.loyaltyPointsPerBill;
     if (sCols.has('loyalty_min_bill_amount')) shape.loyaltyMinBillAmount = settings.loyaltyMinBillAmount;
@@ -383,6 +427,162 @@ apiRouter.get('/auth/me', async (req: AuthRequest, res: Response) => {
 // ============================================================
 // TABLES & LIVE ORDERS
 // ============================================================
+function parseLegacyItemDiscount(rawNotes: string | null | undefined): {
+  notes: string;
+  itemDiscount: number;
+} {
+  const input = (rawNotes || '').trim();
+  if (!input) return { notes: '', itemDiscount: 0 };
+  const match = input.match(/(?:^|\s*·\s*)Disc:\s*-₹\s*(\d+(?:\.\d+)?)\s*$/i);
+  if (!match) {
+    return { notes: input, itemDiscount: 0 };
+  }
+  const disc = Math.max(0, Number(match[1] || 0));
+  const cleanNotes = input.slice(0, match.index ?? input.length).trim();
+  return { notes: cleanNotes, itemDiscount: disc };
+}
+
+async function resolveCustomerInTx(
+  tx: any,
+  opts: {
+    customerId?: number | null;
+    customerName?: string;
+    customerPhone?: string;
+  }
+): Promise<typeof customers.$inferSelect | null> {
+  const cleanName = typeof opts.customerName === 'string' ? opts.customerName.trim() : '';
+  const cleanPhone = typeof opts.customerPhone === 'string' ? opts.customerPhone.trim() : '';
+  let targetCustomer: typeof customers.$inferSelect | null = null;
+
+  if (typeof opts.customerId === 'number' && Number.isInteger(opts.customerId) && opts.customerId > 0) {
+    const [foundById] = await tx
+      .select()
+      .from(customers)
+      .where(eq(customers.id, opts.customerId))
+      .limit(1);
+    if (foundById) targetCustomer = foundById;
+  }
+
+  if (!targetCustomer && cleanPhone) {
+    const [foundByPhone] = await tx
+      .select()
+      .from(customers)
+      .where(eq(customers.phone, cleanPhone))
+      .limit(1);
+    if (foundByPhone) {
+      targetCustomer = foundByPhone;
+    } else {
+      const [createdCustomer] = await tx
+        .insert(customers)
+        .values({
+          name: cleanName || 'Guest',
+          phone: cleanPhone,
+          email: '',
+          pointsBalance: 0,
+          lifetimePointsEarned: 0,
+          lifetimePointsRedeemed: 0,
+          totalSpent: '0.00',
+          visitsCount: 0,
+          notes: '',
+        })
+        .returning();
+      targetCustomer = createdCustomer;
+    }
+  }
+
+  if (targetCustomer && cleanName && cleanName !== targetCustomer.name) {
+    const [renamed] = await tx
+      .update(customers)
+      .set({ name: cleanName, updatedAt: new Date() })
+      .where(eq(customers.id, targetCustomer.id))
+      .returning();
+    if (renamed) targetCustomer = renamed;
+  }
+
+  return targetCustomer;
+}
+
+async function computeOrderFinancials(
+  txOrDb: any,
+  params: {
+    items: Array<{
+      unitPrice: string | number;
+      quantity: number;
+      discountAmount?: string | number;
+      taxRate: string | number;
+    }>;
+    selectedOfferId?: number | null;
+    manualDiscount?: number;
+    additionalCharges?: number;
+    taxEnabled: boolean;
+  }
+) {
+  let subtotal = 0;
+  let itemDiscountAmount = 0;
+  let rawTax = 0;
+
+  for (const item of params.items) {
+    const lineSub = round2(Number(item.unitPrice) * item.quantity);
+    const lineDisc = Math.min(lineSub, Math.max(0, round2(Number(item.discountAmount || 0))));
+    subtotal += lineSub;
+    itemDiscountAmount += lineDisc;
+    if (params.taxEnabled) {
+      rawTax += Math.max(0, lineSub - lineDisc) * (Number(item.taxRate) / 100);
+    }
+  }
+
+  subtotal = round2(subtotal);
+  itemDiscountAmount = round2(itemDiscountAmount);
+  const afterItemDisc = Math.max(0, round2(subtotal - itemDiscountAmount));
+
+  let validOfferId: number | null = null;
+  let offerDiscount = 0;
+  if (params.selectedOfferId && Number.isInteger(params.selectedOfferId) && params.selectedOfferId > 0) {
+    const [offerRow] = await txOrDb
+      .select()
+      .from(offers)
+      .where(eq(offers.id, params.selectedOfferId))
+      .limit(1);
+    if (offerRow) {
+      validOfferId = offerRow.id;
+      if (offerRow.active && afterItemDisc >= Number(offerRow.minOrderAmount || 0)) {
+        if (offerRow.discountType === 'percent') {
+          offerDiscount = (afterItemDisc * Number(offerRow.discountValue)) / 100;
+          const maxCap = Number(offerRow.maxDiscountAmount || 0);
+          if (maxCap > 0) offerDiscount = Math.min(offerDiscount, maxCap);
+        } else {
+          offerDiscount = Number(offerRow.discountValue);
+        }
+      }
+    }
+  }
+
+  const manualDiscount = Math.max(0, round2(Number(params.manualDiscount || 0)));
+  const billDiscountAmount = Math.min(afterItemDisc, round2(offerDiscount + manualDiscount));
+  const discountAmount = Math.min(subtotal, round2(itemDiscountAmount + billDiscountAmount));
+
+  const factor = afterItemDisc > 0 ? Math.max(0, afterItemDisc - billDiscountAmount) / afterItemDisc : 1;
+  const taxAmount = params.taxEnabled ? round2(rawTax * factor) : 0;
+  const cgstAmount = round2(taxAmount / 2);
+  const sgstAmount = round2(taxAmount - cgstAmount);
+  const additionalCharges = Math.max(0, round2(Number(params.additionalCharges || 0)));
+  const totalAmount = round2(Math.max(0, subtotal - discountAmount + taxAmount + additionalCharges));
+
+  return {
+    validOfferId,
+    manualDiscount,
+    itemDiscountAmount,
+    billDiscountAmount,
+    discountAmount,
+    additionalCharges,
+    subtotal,
+    cgstAmount,
+    sgstAmount,
+    taxAmount,
+    totalAmount,
+  };
+}
+
 async function fetchTablesWithOrders() {
   try {
     await ensureSeeded();
@@ -395,16 +595,31 @@ async function fetchTablesWithOrders() {
     db.select(tableShape).from(cafeTables).orderBy(cafeTables.tableNumber)
   );
 
-  // If cafe_tables is empty (e.g. partial seed), attempt direct table seed independently
   if (tableRows.length === 0) {
     try {
-      const defaults = Array.from({ length: 7 }, (_, idx) => ({
-        tableNumber: idx + 1,
-        name: `Table ${idx + 1}`,
-        capacity: idx < 4 ? 4 : idx === 6 ? 6 : 2,
-        status: 'available',
-        currentOrderId: null,
-      }));
+      const defaults = [
+        ...Array.from({ length: 7 }, (_, idx) => ({
+          tableNumber: idx + 1,
+          name: `Table ${idx + 1}`,
+          capacity: idx < 4 ? 4 : idx === 6 ? 6 : 2,
+          status: 'available',
+          currentOrderId: null,
+        })),
+        {
+          tableNumber: 8,
+          name: 'Takeaway 1',
+          capacity: 1,
+          status: 'available',
+          currentOrderId: null,
+        },
+        {
+          tableNumber: 9,
+          name: 'Takeaway 2',
+          capacity: 1,
+          status: 'available',
+          currentOrderId: null,
+        },
+      ];
       await db.insert(cafeTables).values(defaults).onConflictDoNothing();
       tableRows = await db.select(tableShape).from(cafeTables).orderBy(cafeTables.tableNumber);
     } catch (seedTblErr) {
@@ -417,81 +632,37 @@ async function fetchTablesWithOrders() {
     .filter((id): id is number => typeof id === 'number' && id > 0);
 
   let ordersById = new Map<number, any>();
-  let itemsByOrderId = new Map<number, Array<typeof orderItems.$inferSelect>>();
+  let itemsByOrderId = new Map<number, Array<any>>();
 
   if (openOrderIds.length > 0) {
-    try {
-      const [orderCols, orderItemCols] = await Promise.all([
-        getTableColumns('orders'),
-        getTableColumns('order_items'),
-      ]);
-      const hasCol = (cols: Set<string>, col: string, defaultIfUnknown = false) =>
-        cols.size > 0 ? cols.has(col) : defaultIfUnknown;
+    const [orderRows, itemRows] = await withTransientRetry(() =>
+      Promise.all([
+        db.select().from(orders).where(inArray(orders.id, openOrderIds)),
+        db
+          .select()
+          .from(orderItems)
+          .where(inArray(orderItems.orderId, openOrderIds))
+          .orderBy(orderItems.id),
+      ])
+    );
 
-      const orderShape: Record<string, any> = {
-        id: orders.id,
-        orderNumber: orders.orderNumber,
-        tableId: orders.tableId,
-        status: orders.status,
-      };
-      if (hasCol(orderCols, 'order_type', true)) orderShape.orderType = orders.orderType;
-      if (hasCol(orderCols, 'employee_id', true)) orderShape.employeeId = orders.employeeId;
-      if (hasCol(orderCols, 'employee_name', true)) orderShape.employeeName = orders.employeeName;
-      if (hasCol(orderCols, 'notes', true)) orderShape.notes = orders.notes;
-      if (hasCol(orderCols, 'created_at', true)) orderShape.createdAt = orders.createdAt;
-      if (hasCol(orderCols, 'updated_at', true)) orderShape.updatedAt = orders.updatedAt;
-      if (hasCol(orderCols, 'customer_name', false)) orderShape.customerName = orders.customerName;
-      if (hasCol(orderCols, 'customer_phone', false)) orderShape.customerPhone = orders.customerPhone;
+    ordersById = new Map(orderRows.map((o) => [o.id, o]));
 
-      const orderRows = await db
-        .select(orderShape)
-        .from(orders)
-        .where(inArray(orders.id, openOrderIds));
-
-      ordersById = new Map(
-        orderRows.map((o: any) => [
-          o.id,
-          {
-            orderType: 'dine_in',
-            employeeId: null,
-            employeeName: 'Staff',
-            notes: '',
-            ...o,
-            customerName: o.customerName ?? '',
-            customerPhone: o.customerPhone ?? '',
-          },
-        ])
-      );
-
-      const itemShape: Record<string, any> = {
-        id: orderItems.id,
-        orderId: orderItems.orderId,
-        productName: orderItems.productName,
-        unitPrice: orderItems.unitPrice,
-        quantity: orderItems.quantity,
-      };
-      if (hasCol(orderItemCols, 'product_id', true)) itemShape.productId = orderItems.productId;
-      if (hasCol(orderItemCols, 'tax_rate', true)) itemShape.taxRate = orderItems.taxRate;
-      if (hasCol(orderItemCols, 'notes', true)) itemShape.notes = orderItems.notes;
-      if (hasCol(orderItemCols, 'created_at', true)) itemShape.createdAt = orderItems.createdAt;
-
-      const itemRows = await db
-        .select(itemShape)
-        .from(orderItems)
-        .where(inArray(orderItems.orderId, openOrderIds))
-        .orderBy(orderItems.id);
-      for (const item of itemRows as any[]) {
-        const list = itemsByOrderId.get(item.orderId) ?? [];
-        list.push({
-          productId: item.productId ?? null,
-          taxRate: item.taxRate ?? '5.00',
-          notes: item.notes ?? '',
-          ...item,
-        });
-        itemsByOrderId.set(item.orderId, list);
-      }
-    } catch (orderErr) {
-      console.warn('Non-fatal error loading open table orders:', orderErr);
+    for (const item of itemRows) {
+      const list = itemsByOrderId.get(item.orderId) ?? [];
+      const parsedLegacy = parseLegacyItemDiscount(item.notes);
+      const explicitDisc = round2(Number(item.discountAmount || 0));
+      const itemDisc = explicitDisc > 0 ? explicitDisc : parsedLegacy.itemDiscount;
+      list.push({
+        ...item,
+        productId: item.productId ?? null,
+        discountAmount: itemDisc.toFixed(2),
+        taxRate: item.taxRate ?? '5.00',
+        variantName: item.variantName ?? '',
+        addonsJson: Array.isArray(item.addonsJson) ? item.addonsJson : [],
+        notes: explicitDisc > 0 ? (item.notes ?? '') : parsedLegacy.notes,
+      });
+      itemsByOrderId.set(item.orderId, list);
     }
   }
 
@@ -501,24 +672,77 @@ async function fetchTablesWithOrders() {
   return tableRows.map((table) => {
     const order = table.currentOrderId ? ordersById.get(table.currentOrderId) ?? null : null;
     const items = order ? itemsByOrderId.get(order.id) ?? [] : [];
-    let subtotal = 0;
-    let taxAmount = 0;
+
+    let fallbackSubtotal = 0;
+    let fallbackItemDisc = 0;
+    let fallbackTax = 0;
     for (const item of items) {
       const lineSub = Number(item.unitPrice) * item.quantity;
-      subtotal += lineSub;
+      const lineDisc = Math.min(lineSub, Math.max(0, Number(item.discountAmount || 0)));
+      fallbackSubtotal += lineSub;
+      fallbackItemDisc += lineDisc;
       if (taxEnabled) {
-        taxAmount += lineSub * (Number(item.taxRate) / 100);
+        fallbackTax += Math.max(0, lineSub - lineDisc) * (Number(item.taxRate) / 100);
       }
     }
-    subtotal = round2(subtotal);
-    taxAmount = round2(taxAmount);
-    const total = round2(subtotal + taxAmount);
+    fallbackSubtotal = round2(fallbackSubtotal);
+    fallbackItemDisc = round2(fallbackItemDisc);
+    fallbackTax = round2(fallbackTax);
+
+    const savedSub = round2(Number(order?.subtotal || 0));
+    const useSavedTotals = order && (savedSub > 0 || items.length === 0);
+    const subtotal = useSavedTotals ? savedSub : fallbackSubtotal;
+    const itemDiscountAmount = useSavedTotals
+      ? round2(Number(order.itemDiscountAmount || 0))
+      : fallbackItemDisc;
+    const billDiscountAmount = order ? round2(Number(order.billDiscountAmount || 0)) : 0;
+    const discountAmount = useSavedTotals
+      ? round2(Number(order.discountAmount || 0))
+      : round2(itemDiscountAmount + billDiscountAmount);
+    const additionalCharges = order ? round2(Number(order.additionalCharges || 0)) : 0;
+    const taxAmount = useSavedTotals
+      ? taxEnabled
+        ? round2(Number(order.taxAmount || 0))
+        : 0
+      : fallbackTax;
+    const cgstAmount = useSavedTotals
+      ? taxEnabled
+        ? round2(Number(order.cgstAmount || round2(taxAmount / 2)))
+        : 0
+      : round2(taxAmount / 2);
+    const sgstAmount = useSavedTotals
+      ? taxEnabled
+        ? round2(Number(order.sgstAmount || round2(taxAmount - cgstAmount)))
+        : 0
+      : round2(taxAmount - cgstAmount);
+    const total = useSavedTotals && taxEnabled
+      ? round2(Number(order.totalAmount || 0))
+      : round2(Math.max(0, subtotal - discountAmount + taxAmount + additionalCharges));
 
     return {
       ...table,
       currentOrder: order
         ? {
             ...order,
+            tableNumber: table.tableNumber,
+            tableName: table.name,
+            customerId: order.customerId ?? null,
+            customerName: order.customerName ?? '',
+            customerPhone: order.customerPhone ?? '',
+            selectedOfferId: order.selectedOfferId ?? null,
+            manualDiscount: round2(Number(order.manualDiscount || 0)),
+            itemDiscountAmount,
+            billDiscountAmount,
+            discountAmount,
+            additionalCharges,
+            cgstAmount,
+            sgstAmount,
+            paymentMethod: order.paymentMethod || 'cash',
+            paymentStatus: order.paymentStatus || 'unpaid',
+            billId: order.billId ?? null,
+            billNumber: order.billNumber ?? '',
+            kotCount: Number(order.kotCount || 0),
+            lastKotAt: order.lastKotAt ?? null,
             items,
             subtotal,
             taxAmount,
@@ -539,66 +763,192 @@ apiRouter.get('/tables', async (_req: AuthRequest, res: Response) => {
   }
 });
 
+apiRouter.post('/tables', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const requestedNumber = Math.floor(Number(req.body?.tableNumber || 0));
+    let tableNumber = Number.isInteger(requestedNumber) && requestedNumber > 0 ? requestedNumber : 0;
+    if (tableNumber <= 0) {
+      const [maxRow] = await db
+        .select({ maxNum: sql<number>`coalesce(max(${cafeTables.tableNumber}), 0)::int` })
+        .from(cafeTables);
+      tableNumber = (maxRow?.maxNum ?? 0) + 1;
+    }
+    const name = typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 50)
+      : `Table ${tableNumber}`;
+    const capacity = Math.max(1, Math.min(30, Math.floor(Number(req.body?.capacity || 4))));
+    await db.insert(cafeTables).values({
+      tableNumber,
+      name,
+      capacity,
+      status: 'available',
+      currentOrderId: null,
+    });
+    broadcastSync(['tables'], req.actor?.name);
+    res.status(201).json(await fetchTablesWithOrders());
+  } catch (error: any) {
+    if (error?.code === '23505') {
+      return res.status(409).json({ error: 'Table number already exists' });
+    }
+    console.error('Create table error:', error);
+    res.status(500).json({ error: 'Failed to create table' });
+  }
+});
+
+apiRouter.put('/tables/:tableId', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const tableId = parsePositiveId(req.params.tableId);
+    if (!tableId) return res.status(400).json({ error: 'Invalid table ID' });
+    const [existing] = await db.select().from(cafeTables).where(eq(cafeTables.id, tableId)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Table not found' });
+
+    const requestedNumber = Math.floor(Number(req.body?.tableNumber || 0));
+    const tableNumber =
+      Number.isInteger(requestedNumber) && requestedNumber > 0
+        ? requestedNumber
+        : existing.tableNumber;
+    const name = typeof req.body?.name === 'string' && req.body.name.trim()
+      ? req.body.name.trim().slice(0, 50)
+      : existing.name;
+    const capacity = Math.max(
+      1,
+      Math.min(30, Math.floor(Number(req.body?.capacity || existing.capacity || 4)))
+    );
+    const [updated] = await db
+      .update(cafeTables)
+      .set({ tableNumber, name, capacity, updatedAt: new Date() })
+      .where(eq(cafeTables.id, tableId))
+      .returning();
+    if (!updated) return res.status(404).json({ error: 'Table not found' });
+    broadcastSync(['tables'], req.actor?.name);
+    res.json(await fetchTablesWithOrders());
+  } catch (error: any) {
+    if (error?.code === '23505') {
+      return res.status(409).json({ error: 'Table number already exists' });
+    }
+    console.error('Update table error:', error);
+    res.status(500).json({ error: 'Failed to update table' });
+  }
+});
+
+apiRouter.delete('/tables/:tableId', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const tableId = parsePositiveId(req.params.tableId);
+    if (!tableId) return res.status(400).json({ error: 'Invalid table ID' });
+    const [existing] = await db.select().from(cafeTables).where(eq(cafeTables.id, tableId)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Table not found' });
+    if (existing.currentOrderId || existing.status === 'occupied' || existing.status === 'billing_pending') {
+      return res.status(400).json({ error: 'Clear active order before deleting this table' });
+    }
+    await db.delete(cafeTables).where(eq(cafeTables.id, tableId));
+    broadcastSync(['tables'], req.actor?.name);
+    res.json(await fetchTablesWithOrders());
+  } catch (error) {
+    console.error('Delete table error:', error);
+    res.status(500).json({ error: 'Failed to delete table' });
+  }
+});
+
 apiRouter.post('/tables/:tableId/order', async (req: AuthRequest, res: Response) => {
   try {
     const tableId = parsePositiveId(req.params.tableId);
     if (!tableId) return res.status(400).json({ error: 'Invalid table ID' });
 
-    const { items, status, notes, employeeId, employeeName, customerName, customerPhone } =
-      req.body || {};
+    const {
+      items,
+      status,
+      notes,
+      employeeId,
+      employeeName,
+      customerId,
+      customerName,
+      customerPhone,
+      selectedOfferId,
+      manualDiscount = 0,
+      additionalCharges = 0,
+      paymentMethod = 'cash',
+      incrementKot = false,
+    } = req.body || {};
+
     if (!Array.isArray(items)) {
       return res.status(400).json({ error: 'Order items array is required' });
     }
 
-    const cafeTableShape = await getCafeTableSelectShape();
-    const tableRows: any[] = await withTransientRetry(() =>
-      db.select(cafeTableShape).from(cafeTables).where(eq(cafeTables.id, tableId)).limit(1)
-    );
-    const table = tableRows[0];
-    if (!table) return res.status(404).json({ error: 'Table not found' });
-
     const cleanCustomerName = typeof customerName === 'string' ? customerName.trim() : '';
     const cleanCustomerPhone = typeof customerPhone === 'string' ? customerPhone.trim() : '';
+    const validPaymentMethods = new Set(['cash', 'upi', 'card', 'split', 'credit']);
+    const cleanPaymentMethod = validPaymentMethods.has(paymentMethod) ? paymentMethod : 'cash';
 
     const rawCleanItems = items
       .filter((i: any) => i && typeof i.productName === 'string' && Number(i.quantity) > 0)
-      .map((i: any) => ({
-        productId:
-          typeof i.productId === 'number' && Number.isInteger(i.productId) && i.productId > 0
-            ? i.productId
-            : null,
-        productName: String(i.productName).trim(),
-        unitPrice: round2(Number(i.unitPrice || 0)).toFixed(2),
-        quantity: Math.max(1, Math.floor(Number(i.quantity))),
-        taxRate: round2(Number(i.taxRate ?? 5)).toFixed(2),
-        notes: typeof i.notes === 'string' ? i.notes.trim() : '',
-      }));
+      .map((i: any) => {
+        const parsedNotes = parseLegacyItemDiscount(typeof i.notes === 'string' ? i.notes : '');
+        const rawDisc =
+          i.discountAmount !== undefined && i.discountAmount !== null
+            ? Number(i.discountAmount)
+            : parsedNotes.itemDiscount;
+        const qty = Math.max(1, Math.floor(Number(i.quantity)));
+        const price = Math.max(0, round2(Number(i.unitPrice || 0)));
+        const maxLine = round2(price * qty);
+        return {
+          productId:
+            typeof i.productId === 'number' && Number.isInteger(i.productId) && i.productId > 0
+              ? i.productId
+              : null,
+          productName: String(i.productName).trim(),
+          unitPrice: price.toFixed(2),
+          quantity: qty,
+          discountAmount: Math.min(maxLine, Math.max(0, round2(rawDisc || 0))).toFixed(2),
+          taxRate: round2(Number(i.taxRate ?? 5)).toFixed(2),
+          variantName: typeof i.variantName === 'string' ? i.variantName.trim().slice(0, 80) : '',
+          addonsJson: sanitizeAddons(i.addonsJson),
+          notes:
+            i.discountAmount !== undefined && i.discountAmount !== null
+              ? typeof i.notes === 'string'
+                ? i.notes.trim()
+                : ''
+              : parsedNotes.notes,
+        };
+      });
+
+    const hasAnyDiscountInput =
+      rawCleanItems.some((i) => Number(i.discountAmount) > 0) ||
+      Number(manualDiscount || 0) > 0 ||
+      Boolean(selectedOfferId);
+
+    if (
+      hasAnyDiscountInput &&
+      req.actor?.role !== 'admin' &&
+      !req.actor?.permissions?.canDiscount
+    ) {
+      return res.status(403).json({ error: 'You do not have permission to apply discounts' });
+    }
 
     if (rawCleanItems.length === 0) {
-      // If empty items, clear any current order and mark available
-      const [orderCols, tableCols] = await Promise.all([
-        getTableColumns('orders'),
-        getTableColumns('cafe_tables'),
-      ]);
-      await withTransientRetry(async () => {
-        if (table.currentOrderId) {
-          const orderClearSet: Record<string, any> = { status: 'cancelled' };
-          if (orderCols.has('updated_at')) orderClearSet.updatedAt = new Date();
-          await db
-            .update(orders)
-            .set(orderClearSet)
-            .where(eq(orders.id, table.currentOrderId));
-        }
-        const tableClearSet: Record<string, any> = {
-          status: 'available',
-          currentOrderId: null,
-        };
-        if (tableCols.has('updated_at')) tableClearSet.updatedAt = new Date();
-        await db
-          .update(cafeTables)
-          .set(tableClearSet)
-          .where(eq(cafeTables.id, tableId));
-      });
+      await withTransientRetry(() =>
+        db.transaction(async (tx) => {
+          const lockRes: any = await tx.execute(
+            sql`SELECT id, current_order_id FROM cafe_tables WHERE id = ${tableId} FOR UPDATE`
+          );
+          const lockedTable = lockRes?.rows?.[0];
+          if (!lockedTable) {
+            const err: any = new Error('Table not found');
+            err.status = 404;
+            throw err;
+          }
+          const curOrderId = lockedTable.current_order_id ? Number(lockedTable.current_order_id) : null;
+          if (curOrderId) {
+            await tx
+              .update(orders)
+              .set({ status: 'cancelled', updatedAt: new Date() })
+              .where(eq(orders.id, curOrderId));
+          }
+          await tx
+            .update(cafeTables)
+            .set({ status: 'available', currentOrderId: null, updatedAt: new Date() })
+            .where(eq(cafeTables.id, tableId));
+        })
+      );
 
       broadcastSync(['tables', 'orders'], req.actor?.name);
       return res.json(await fetchTablesWithOrders());
@@ -625,10 +975,8 @@ apiRouter.post('/tables/:tableId/order', async (req: AuthRequest, res: Response)
       productId: i.productId !== null && validProductIds.has(i.productId) ? i.productId : null,
     }));
 
-    const nextTableStatus =
-      status === 'billing_pending' ? 'billing_pending' : 'occupied';
-    const nextOrderStatus =
-      status === 'billing_pending' ? 'billing_pending' : 'open';
+    const cafeSettings = await getSettingsRow();
+    const taxEnabled = cafeSettings?.taxEnabled ?? true;
 
     const candidateEmpId =
       typeof employeeId === 'number' && Number.isInteger(employeeId) && employeeId > 0
@@ -654,177 +1002,179 @@ apiRouter.post('/tables/:tableId/order', async (req: AuthRequest, res: Response)
         ? employeeName.trim()
         : req.actor?.name || 'Staff';
 
-    const executeOrderSave = async (forceRefreshCols = false, minimalFallback = false) => {
-      const [orderCols, orderItemCols, tableCols] = await Promise.all([
-        getTableColumns('orders', forceRefreshCols),
-        getTableColumns('order_items', forceRefreshCols),
-        getTableColumns('cafe_tables', forceRefreshCols),
-      ]);
-      const hasOrderCol = (col: string, defaultIfUnknown = false) =>
-        orderCols.size > 0 ? orderCols.has(col) : (minimalFallback ? false : defaultIfUnknown);
-      const hasItemCol = (col: string, defaultIfUnknown = false) =>
-        orderItemCols.size > 0 ? orderItemCols.has(col) : (minimalFallback ? false : defaultIfUnknown);
-      const hasTableCol = (col: string, defaultIfUnknown = false) =>
-        tableCols.size > 0 ? tableCols.has(col) : (minimalFallback ? false : defaultIfUnknown);
+    const requestedOfferId =
+      typeof selectedOfferId === 'number' && Number.isInteger(selectedOfferId) && selectedOfferId > 0
+        ? selectedOfferId
+        : null;
 
-      return withTransientRetry(() =>
-        db.transaction(async (tx) => {
-          let orderId = table.currentOrderId;
-          if (orderId) {
-            const [existingOrder] = await tx
-              .select({ id: orders.id })
-              .from(orders)
-              .where(eq(orders.id, orderId))
-              .limit(1);
-            if (!existingOrder) {
-              orderId = null;
-            }
-          }
+    const { savedCustomer } = await withTransientRetry(() =>
+      db.transaction(async (tx) => {
+        const lockRes: any = await tx.execute(
+          sql`SELECT id, table_number, name, status, current_order_id FROM cafe_tables WHERE id = ${tableId} FOR UPDATE`
+        );
+        const lockedTable = lockRes?.rows?.[0];
+        if (!lockedTable) {
+          const err: any = new Error('Table not found');
+          err.status = 404;
+          throw err;
+        }
 
-          if (orderId) {
-            const updateData: Record<string, any> = {
-              status: nextOrderStatus,
-            };
-            if (!minimalFallback && hasOrderCol('notes', true)) {
-              updateData.notes = typeof notes === 'string' ? notes : '';
-            }
-            if (!minimalFallback && hasOrderCol('updated_at', true)) {
-              updateData.updatedAt = new Date();
-            }
-            if (!minimalFallback && hasOrderCol('customer_name', false)) {
-              updateData.customerName = cleanCustomerName;
-            }
-            if (!minimalFallback && hasOrderCol('customer_phone', false)) {
-              updateData.customerPhone = cleanCustomerPhone;
-            }
+        let orderId: number | null = lockedTable.current_order_id
+          ? Number(lockedTable.current_order_id)
+          : null;
+        let existingOrder: typeof orders.$inferSelect | null = null;
 
-            await tx.update(orders).set(updateData).where(eq(orders.id, orderId));
-            await tx.delete(orderItems).where(eq(orderItems.orderId, orderId));
-          } else {
-            const orderNum = `ORD-${Date.now()}-${table.tableNumber}-${Math.floor(100 + Math.random() * 900)}`;
-            const orderEntries: Array<[string, any]> = [
-              ['order_number', orderNum],
-              ['table_id', table.id],
-              ['status', nextOrderStatus],
-            ];
-            if (!minimalFallback && hasOrderCol('order_type', true)) {
-              orderEntries.push(['order_type', 'dine_in']);
-            }
-            if (!minimalFallback && hasOrderCol('employee_id', true)) {
-              orderEntries.push(['employee_id', actingEmpId]);
-            }
-            if (!minimalFallback && hasOrderCol('employee_name', true)) {
-              orderEntries.push(['employee_name', actingEmpName]);
-            }
-            if (!minimalFallback && hasOrderCol('notes', true)) {
-              orderEntries.push(['notes', typeof notes === 'string' ? notes : '']);
-            }
-            if (!minimalFallback && hasOrderCol('customer_name', false)) {
-              orderEntries.push(['customer_name', cleanCustomerName]);
-            }
-            if (!minimalFallback && hasOrderCol('customer_phone', false)) {
-              orderEntries.push(['customer_phone', cleanCustomerPhone]);
-            }
-
-            orderId = await insertRowReturningId(tx, 'orders', orderEntries);
-          }
-
-          const itemColsList = ['order_id', 'product_name', 'unit_price', 'quantity'];
-          const includeProductId = hasItemCol('product_id', true);
-          const includeTaxRate = hasItemCol('tax_rate', true);
-          const includeItemNotes = !minimalFallback && hasItemCol('notes', true);
-          if (includeProductId) itemColsList.push('product_id');
-          if (includeTaxRate) itemColsList.push('tax_rate');
-          if (includeItemNotes) itemColsList.push('notes');
-
-          const itemValueRows = cleanItems.map((item) => {
-            const row: any[] = [
-              orderId!,
-              item.productName,
-              item.unitPrice,
-              item.quantity,
-            ];
-            if (includeProductId) row.push(item.productId);
-            if (includeTaxRate) row.push(item.taxRate);
-            if (includeItemNotes) row.push(item.notes);
-            return row;
-          });
-
-          await insertOrderItemsSafe(tx, itemColsList, itemValueRows);
-
-          const tableUpdate: Record<string, any> = {
-            status: nextTableStatus,
-            currentOrderId: orderId,
-          };
-          if (!minimalFallback && hasTableCol('updated_at', true)) {
-            tableUpdate.updatedAt = new Date();
-          }
-
-          await tx
-            .update(cafeTables)
-            .set(tableUpdate)
-            .where(eq(cafeTables.id, tableId));
-        })
-      );
-    };
-
-    try {
-      await executeOrderSave(false, false);
-    } catch (saveErr: any) {
-      const saveInfo = extractErrorCode(saveErr);
-      if (saveInfo.code === '42703') {
-        console.warn('Retrying table order save with minimal columns after 42703:', saveInfo.message);
-        await executeOrderSave(true, true);
-      } else {
-        throw saveErr;
-      }
-    }
-
-    // Non-fatal customer profile save when contact phone is provided
-    let savedCustomerRecord = false;
-    if (cleanCustomerPhone) {
-      try {
-        const customerCols = await getTableColumns('customers');
-        if (customerCols.size > 0) {
-          const [existingCust] = await db
+        if (orderId) {
+          const [found] = await tx
             .select()
-            .from(customers)
-            .where(eq(customers.phone, cleanCustomerPhone))
+            .from(orders)
+            .where(eq(orders.id, orderId))
             .limit(1);
-          if (existingCust) {
-            if (cleanCustomerName && cleanCustomerName !== existingCust.name) {
-              await db
-                .update(customers)
-                .set({ name: cleanCustomerName, updatedAt: new Date() })
-                .where(eq(customers.id, existingCust.id));
-              savedCustomerRecord = true;
-            }
+          if (found && found.status !== 'completed' && found.status !== 'cancelled' && !found.billId) {
+            existingOrder = found;
           } else {
-            await db.insert(customers).values({
-              name: cleanCustomerName || 'Guest',
-              phone: cleanCustomerPhone,
-              email: '',
-              pointsBalance: 0,
-              lifetimePointsEarned: 0,
-              lifetimePointsRedeemed: 0,
-              totalSpent: '0.00',
-              visitsCount: 0,
-              notes: '',
-            });
-            savedCustomerRecord = true;
+            orderId = null;
           }
         }
-      } catch (custErr) {
-        console.warn('Non-fatal customer save warning on table order:', custErr);
-      }
-    }
+
+        const resolvedCustomer = await resolveCustomerInTx(tx, {
+          customerId: typeof customerId === 'number' ? customerId : null,
+          customerName: cleanCustomerName,
+          customerPhone: cleanCustomerPhone,
+        });
+
+        const financials = await computeOrderFinancials(tx, {
+          items: cleanItems,
+          selectedOfferId: requestedOfferId,
+          manualDiscount: Number(manualDiscount || 0),
+          additionalCharges: Number(additionalCharges || 0),
+          taxEnabled,
+        });
+
+        const activeKitchenStatuses = new Set(['preparing', 'ready', 'served']);
+        const nextTableStatus = status === 'billing_pending' ? 'billing_pending' : 'occupied';
+        const nextOrderStatus =
+          status === 'billing_pending'
+            ? 'billing_pending'
+            : existingOrder && activeKitchenStatuses.has(existingOrder.status) && !incrementKot
+            ? existingOrder.status
+            : 'open';
+
+        const persistedCustomerName = cleanCustomerName || resolvedCustomer?.name || '';
+        const persistedCustomerPhone = cleanCustomerPhone || resolvedCustomer?.phone || '';
+        const now = new Date();
+        const prevKotCount = existingOrder ? Number(existingOrder.kotCount || 0) : 0;
+        const nextKotCount = incrementKot ? prevKotCount + 1 : prevKotCount;
+        const nextLastKotAt = incrementKot ? now : existingOrder?.lastKotAt ?? null;
+
+        const tableOrderType = /^\s*takeaway\b/i.test(String(lockedTable.name || ''))
+          ? 'takeaway'
+          : 'dine_in';
+
+        if (orderId && existingOrder) {
+          await tx
+            .update(orders)
+            .set({
+              tableId,
+              orderType: tableOrderType,
+              customerId: resolvedCustomer?.id ?? null,
+              customerName: persistedCustomerName,
+              customerPhone: persistedCustomerPhone,
+              selectedOfferId: financials.validOfferId,
+              manualDiscount: financials.manualDiscount.toFixed(2),
+              itemDiscountAmount: financials.itemDiscountAmount.toFixed(2),
+              billDiscountAmount: financials.billDiscountAmount.toFixed(2),
+              discountAmount: financials.discountAmount.toFixed(2),
+              additionalCharges: financials.additionalCharges.toFixed(2),
+              subtotal: financials.subtotal.toFixed(2),
+              cgstAmount: financials.cgstAmount.toFixed(2),
+              sgstAmount: financials.sgstAmount.toFixed(2),
+              taxAmount: financials.taxAmount.toFixed(2),
+              totalAmount: financials.totalAmount.toFixed(2),
+              paymentMethod: cleanPaymentMethod,
+              paymentStatus: existingOrder.paymentStatus || 'unpaid',
+              kotCount: nextKotCount,
+              lastKotAt: nextLastKotAt,
+              status: nextOrderStatus,
+              notes: typeof notes === 'string' ? notes : '',
+              updatedAt: now,
+            })
+            .where(eq(orders.id, orderId));
+
+          await tx.delete(orderItems).where(eq(orderItems.orderId, orderId));
+        } else {
+          const orderNum = `ORD-${Date.now()}-${lockedTable.table_number}-${Math.floor(100 + Math.random() * 900)}`;
+          const [inserted] = await tx
+            .insert(orders)
+            .values({
+              orderNumber: orderNum,
+              tableId,
+              orderType: tableOrderType,
+              employeeId: actingEmpId,
+              employeeName: actingEmpName,
+              customerId: resolvedCustomer?.id ?? null,
+              customerName: persistedCustomerName,
+              customerPhone: persistedCustomerPhone,
+              selectedOfferId: financials.validOfferId,
+              manualDiscount: financials.manualDiscount.toFixed(2),
+              itemDiscountAmount: financials.itemDiscountAmount.toFixed(2),
+              billDiscountAmount: financials.billDiscountAmount.toFixed(2),
+              discountAmount: financials.discountAmount.toFixed(2),
+              additionalCharges: financials.additionalCharges.toFixed(2),
+              subtotal: financials.subtotal.toFixed(2),
+              cgstAmount: financials.cgstAmount.toFixed(2),
+              sgstAmount: financials.sgstAmount.toFixed(2),
+              taxAmount: financials.taxAmount.toFixed(2),
+              totalAmount: financials.totalAmount.toFixed(2),
+              paymentMethod: cleanPaymentMethod,
+              paymentStatus: 'unpaid',
+              kotCount: nextKotCount,
+              lastKotAt: nextLastKotAt,
+              status: nextOrderStatus,
+              notes: typeof notes === 'string' ? notes : '',
+              updatedAt: now,
+            })
+            .returning({ id: orders.id });
+          orderId = inserted.id;
+        }
+
+        await tx.insert(orderItems).values(
+          cleanItems.map((item) => ({
+            orderId: orderId!,
+            productId: item.productId,
+            productName: item.productName,
+            unitPrice: item.unitPrice,
+            quantity: item.quantity,
+            discountAmount: item.discountAmount,
+            taxRate: item.taxRate,
+            variantName: item.variantName,
+            addonsJson: item.addonsJson,
+            notes: item.notes,
+          }))
+        );
+
+        await tx
+          .update(cafeTables)
+          .set({
+            status: nextTableStatus,
+            currentOrderId: orderId,
+            updatedAt: now,
+          })
+          .where(eq(cafeTables.id, tableId));
+
+        return { savedCustomer: Boolean(resolvedCustomer) };
+      })
+    );
 
     broadcastSync(
-      savedCustomerRecord ? ['tables', 'orders', 'loyalty'] : ['tables', 'orders'],
+      savedCustomer ? ['tables', 'orders', 'loyalty'] : ['tables', 'orders'],
       req.actor?.name
     );
     res.json(await fetchTablesWithOrders());
   } catch (error: any) {
+    if (error?.status === 404) {
+      return res.status(404).json({ error: error.message });
+    }
     console.error('Save table order error:', error);
     const info = extractErrorCode(error);
     if (info.isTransientConn) {
@@ -845,45 +1195,70 @@ apiRouter.post('/tables/:tableId/transfer', async (req: AuthRequest, res: Respon
       return res.status(400).json({ error: 'Valid distinct source and target tables required' });
     }
 
-    const [source] = await db.select().from(cafeTables).where(eq(cafeTables.id, sourceTableId)).limit(1);
-    const [target] = await db.select().from(cafeTables).where(eq(cafeTables.id, targetTableId)).limit(1);
+    const lowId = Math.min(sourceTableId, targetTableId);
+    const highId = Math.max(sourceTableId, targetTableId);
 
-    if (!source || !target) return res.status(404).json({ error: 'Table not found' });
-    if (!source.currentOrderId) {
-      return res.status(400).json({ error: 'Source table has no active order to transfer' });
-    }
-    if (target.status !== 'available' || target.currentOrderId) {
-      return res.status(400).json({ error: `${target.name} is currently occupied. Select an available table.` });
-    }
+    await withTransientRetry(() =>
+      db.transaction(async (tx) => {
+        const lockRes: any = await tx.execute(
+          sql`SELECT id, name, status, current_order_id FROM cafe_tables WHERE id IN (${lowId}, ${highId}) ORDER BY id FOR UPDATE`
+        );
+        const rows = Array.isArray(lockRes?.rows) ? lockRes.rows : [];
+        const source = rows.find((r: any) => Number(r.id) === sourceTableId);
+        const target = rows.find((r: any) => Number(r.id) === targetTableId);
 
-    await db.transaction(async (tx) => {
-      await tx
-        .update(orders)
-        .set({ tableId: target.id, updatedAt: new Date() })
-        .where(eq(orders.id, source.currentOrderId!));
+        if (!source || !target) {
+          const err: any = new Error('Table not found');
+          err.status = 404;
+          throw err;
+        }
+        if (!source.current_order_id) {
+          const err: any = new Error('Source table has no active order to transfer');
+          err.status = 400;
+          throw err;
+        }
+        if (target.status !== 'available' || target.current_order_id) {
+          const err: any = new Error(`${target.name} is currently occupied. Select an available table.`);
+          err.status = 400;
+          throw err;
+        }
 
-      await tx
-        .update(cafeTables)
-        .set({
-          status: source.status,
-          currentOrderId: source.currentOrderId,
-          updatedAt: new Date(),
-        })
-        .where(eq(cafeTables.id, target.id));
+        const sourceOrderId = Number(source.current_order_id);
+        const targetOrderType = /^\s*takeaway\b/i.test(String(target.name || ''))
+          ? 'takeaway'
+          : 'dine_in';
+        const now = new Date();
+        await tx
+          .update(orders)
+          .set({ tableId: targetTableId, orderType: targetOrderType, updatedAt: now })
+          .where(eq(orders.id, sourceOrderId));
 
-      await tx
-        .update(cafeTables)
-        .set({
-          status: 'available',
-          currentOrderId: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(cafeTables.id, source.id));
-    });
+        await tx
+          .update(cafeTables)
+          .set({
+            status: source.status === 'billing_pending' ? 'billing_pending' : 'occupied',
+            currentOrderId: sourceOrderId,
+            updatedAt: now,
+          })
+          .where(eq(cafeTables.id, targetTableId));
+
+        await tx
+          .update(cafeTables)
+          .set({
+            status: 'available',
+            currentOrderId: null,
+            updatedAt: now,
+          })
+          .where(eq(cafeTables.id, sourceTableId));
+      })
+    );
 
     broadcastSync(['tables', 'orders'], req.actor?.name);
     res.json(await fetchTablesWithOrders());
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.status === 400 || error?.status === 404) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('Transfer table error:', error);
     res.status(500).json({ error: 'Failed to transfer table order' });
   }
@@ -894,27 +1269,655 @@ apiRouter.post('/tables/:tableId/clear', async (req: AuthRequest, res: Response)
     const tableId = parsePositiveId(req.params.tableId);
     if (!tableId) return res.status(400).json({ error: 'Invalid table ID' });
 
-    const [table] = await db.select().from(cafeTables).where(eq(cafeTables.id, tableId)).limit(1);
-    if (!table) return res.status(404).json({ error: 'Table not found' });
-
-    await db.transaction(async (tx) => {
-      if (table.currentOrderId) {
+    await withTransientRetry(() =>
+      db.transaction(async (tx) => {
+        const lockRes: any = await tx.execute(
+          sql`SELECT id, current_order_id FROM cafe_tables WHERE id = ${tableId} FOR UPDATE`
+        );
+        const table = lockRes?.rows?.[0];
+        if (!table) {
+          const err: any = new Error('Table not found');
+          err.status = 404;
+          throw err;
+        }
+        const now = new Date();
+        if (table.current_order_id) {
+          await tx
+            .update(orders)
+            .set({ status: 'cancelled', updatedAt: now })
+            .where(eq(orders.id, Number(table.current_order_id)));
+        }
         await tx
-          .update(orders)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(orders.id, table.currentOrderId));
-      }
-      await tx
-        .update(cafeTables)
-        .set({ status: 'available', currentOrderId: null, updatedAt: new Date() })
-        .where(eq(cafeTables.id, tableId));
-    });
+          .update(cafeTables)
+          .set({ status: 'available', currentOrderId: null, updatedAt: now })
+          .where(eq(cafeTables.id, tableId));
+      })
+    );
 
     broadcastSync(['tables', 'orders'], req.actor?.name);
     res.json(await fetchTablesWithOrders());
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.status === 404) {
+      return res.status(404).json({ error: error.message });
+    }
     console.error('Clear table error:', error);
     res.status(500).json({ error: 'Failed to clear table' });
+  }
+});
+
+apiRouter.post('/tables/:tableId/reserve', async (req: AuthRequest, res: Response) => {
+  try {
+    const tableId = parsePositiveId(req.params.tableId);
+    if (!tableId) return res.status(400).json({ error: 'Invalid table ID' });
+
+    await db.transaction(async (tx) => {
+      const lockRes: any = await tx.execute(
+        sql`SELECT id, status, current_order_id FROM cafe_tables WHERE id = ${tableId} FOR UPDATE`
+      );
+      const table = lockRes?.rows?.[0];
+      if (!table) {
+        const err: any = new Error('Table not found');
+        err.status = 404;
+        throw err;
+      }
+      if (table.current_order_id || table.status === 'occupied' || table.status === 'billing_pending') {
+        const err: any = new Error('Cannot change reservation while table has an active order');
+        err.status = 400;
+        throw err;
+      }
+      const nextStatus = req.body?.reserved === false || table.status === 'reserved' ? 'available' : 'reserved';
+      await tx
+        .update(cafeTables)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(cafeTables.id, tableId));
+    });
+
+    broadcastSync(['tables'], req.actor?.name);
+    res.json(await fetchTablesWithOrders());
+  } catch (error: any) {
+    if (error?.status === 400 || error?.status === 404) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error('Reserve table error:', error);
+    res.status(500).json({ error: 'Failed to update table reservation' });
+  }
+});
+
+apiRouter.post('/tables/:tableId/merge', async (req: AuthRequest, res: Response) => {
+  try {
+    const targetTableId = parsePositiveId(req.params.tableId);
+    const sourceTableId = parsePositiveId(String(req.body?.sourceTableId ?? ''));
+    if (!targetTableId || !sourceTableId || targetTableId === sourceTableId) {
+      return res.status(400).json({ error: 'Select two distinct occupied tables to merge' });
+    }
+
+    const cafeSettings = await getSettingsRow();
+    const taxEnabled = cafeSettings?.taxEnabled ?? true;
+    const lowId = Math.min(targetTableId, sourceTableId);
+    const highId = Math.max(targetTableId, sourceTableId);
+
+    await withTransientRetry(() =>
+      db.transaction(async (tx) => {
+        const lockRes: any = await tx.execute(
+          sql`SELECT id, current_order_id FROM cafe_tables WHERE id IN (${lowId}, ${highId}) ORDER BY id FOR UPDATE`
+        );
+        const rows = Array.isArray(lockRes?.rows) ? lockRes.rows : [];
+        const target = rows.find((r: any) => Number(r.id) === targetTableId);
+        const source = rows.find((r: any) => Number(r.id) === sourceTableId);
+
+        if (!target || !source) {
+          const err: any = new Error('Table not found');
+          err.status = 404;
+          throw err;
+        }
+        if (!target.current_order_id || !source.current_order_id) {
+          const err: any = new Error('Both tables must have active orders to merge');
+          err.status = 400;
+          throw err;
+        }
+
+        const targetOrderId = Number(target.current_order_id);
+        const sourceOrderId = Number(source.current_order_id);
+
+        const [targetOrder] = await tx.select().from(orders).where(eq(orders.id, targetOrderId)).limit(1);
+        const [sourceOrder] = await tx.select().from(orders).where(eq(orders.id, sourceOrderId)).limit(1);
+        if (!targetOrder || !sourceOrder) {
+          const err: any = new Error('Active order not found for selected table');
+          err.status = 404;
+          throw err;
+        }
+
+        const [sourceItems, targetItems] = await Promise.all([
+          tx.select().from(orderItems).where(eq(orderItems.orderId, sourceOrderId)),
+          tx.select().from(orderItems).where(eq(orderItems.orderId, targetOrderId)),
+        ]);
+
+        for (const srcItem of sourceItems) {
+          const match = targetItems.find(
+            (t) =>
+              t.productName === srcItem.productName &&
+              Number(t.unitPrice) === Number(srcItem.unitPrice) &&
+              (t.notes || '') === (srcItem.notes || '')
+          );
+          if (match) {
+            const mergedQty = match.quantity + srcItem.quantity;
+            const mergedDisc = round2(Number(match.discountAmount || 0) + Number(srcItem.discountAmount || 0));
+            match.quantity = mergedQty;
+            match.discountAmount = mergedDisc.toFixed(2);
+            await tx
+              .update(orderItems)
+              .set({ quantity: mergedQty, discountAmount: mergedDisc.toFixed(2) })
+              .where(eq(orderItems.id, match.id));
+          } else {
+            const [insertedItem] = await tx
+              .insert(orderItems)
+              .values({
+                orderId: targetOrderId,
+                productId: srcItem.productId,
+                productName: srcItem.productName,
+                unitPrice: srcItem.unitPrice,
+                quantity: srcItem.quantity,
+                discountAmount: srcItem.discountAmount,
+                taxRate: srcItem.taxRate,
+                variantName: srcItem.variantName || '',
+                addonsJson: Array.isArray(srcItem.addonsJson) ? srcItem.addonsJson : [],
+                notes: srcItem.notes || '',
+              })
+              .returning();
+            targetItems.push(insertedItem);
+          }
+        }
+
+        const mergedManualDiscount = round2(
+          Number(targetOrder.manualDiscount || 0) + Number(sourceOrder.manualDiscount || 0)
+        );
+        const mergedAdditionalCharges = round2(
+          Number(targetOrder.additionalCharges || 0) + Number(sourceOrder.additionalCharges || 0)
+        );
+        const financials = await computeOrderFinancials(tx, {
+          items: targetItems,
+          selectedOfferId: targetOrder.selectedOfferId ?? sourceOrder.selectedOfferId ?? null,
+          manualDiscount: mergedManualDiscount,
+          additionalCharges: mergedAdditionalCharges,
+          taxEnabled,
+        });
+
+        const now = new Date();
+        await tx
+          .update(orders)
+          .set({ status: 'cancelled', updatedAt: now })
+          .where(eq(orders.id, sourceOrderId));
+
+        await tx
+          .update(cafeTables)
+          .set({ status: 'available', currentOrderId: null, updatedAt: now })
+          .where(eq(cafeTables.id, sourceTableId));
+
+        await tx
+          .update(orders)
+          .set({
+            customerId: targetOrder.customerId ?? sourceOrder.customerId ?? null,
+            customerName: targetOrder.customerName || sourceOrder.customerName || '',
+            customerPhone: targetOrder.customerPhone || sourceOrder.customerPhone || '',
+            selectedOfferId: financials.validOfferId,
+            manualDiscount: financials.manualDiscount.toFixed(2),
+            itemDiscountAmount: financials.itemDiscountAmount.toFixed(2),
+            billDiscountAmount: financials.billDiscountAmount.toFixed(2),
+            discountAmount: financials.discountAmount.toFixed(2),
+            additionalCharges: financials.additionalCharges.toFixed(2),
+            subtotal: financials.subtotal.toFixed(2),
+            cgstAmount: financials.cgstAmount.toFixed(2),
+            sgstAmount: financials.sgstAmount.toFixed(2),
+            taxAmount: financials.taxAmount.toFixed(2),
+            totalAmount: financials.totalAmount.toFixed(2),
+            kotCount: Number(targetOrder.kotCount || 0) + Number(sourceOrder.kotCount || 0),
+            notes: [targetOrder.notes, sourceOrder.notes].filter(Boolean).join(' | '),
+            updatedAt: now,
+          })
+          .where(eq(orders.id, targetOrderId));
+      })
+    );
+
+    broadcastSync(['tables', 'orders'], req.actor?.name);
+    res.json(await fetchTablesWithOrders());
+  } catch (error: any) {
+    if (error?.status === 400 || error?.status === 404) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error('Merge tables error:', error);
+    res.status(500).json({ error: 'Failed to merge tables' });
+  }
+});
+
+// ============================================================
+// KITCHEN ORDERS (KOT) & ORDER MANAGEMENT
+// ============================================================
+apiRouter.get('/orders', async (req: AuthRequest, res: Response) => {
+  try {
+    const limit = Math.min(250, Math.max(20, Number(req.query.limit || 120)));
+    const orderRows = await withTransientRetry(() =>
+      db.select().from(orders).orderBy(desc(orders.createdAt), desc(orders.id)).limit(limit)
+    );
+    if (orderRows.length === 0) return res.json([]);
+
+    const orderIds = orderRows.map((o) => o.id);
+    const [allItems, allTables] = await Promise.all([
+      db.select().from(orderItems).where(inArray(orderItems.orderId, orderIds)).orderBy(orderItems.id),
+      db.select({ id: cafeTables.id, name: cafeTables.name, tableNumber: cafeTables.tableNumber }).from(cafeTables),
+    ]);
+    const tableMap = new Map(allTables.map((t) => [t.id, t]));
+    const itemsMap = new Map<number, Array<any>>();
+    for (const it of allItems) {
+      const arr = itemsMap.get(it.orderId) ?? [];
+      const parsedLegacy = parseLegacyItemDiscount(it.notes);
+      const explicitDisc = round2(Number(it.discountAmount || 0));
+      const itemDisc = explicitDisc > 0 ? explicitDisc : parsedLegacy.itemDiscount;
+      arr.push({
+        ...it,
+        discountAmount: itemDisc.toFixed(2),
+        variantName: it.variantName ?? '',
+        addonsJson: Array.isArray(it.addonsJson) ? it.addonsJson : [],
+        notes: explicitDisc > 0 ? (it.notes ?? '') : parsedLegacy.notes,
+      });
+      itemsMap.set(it.orderId, arr);
+    }
+
+    const cafeSettings = await getSettingsRow();
+    const taxEnabled = cafeSettings?.taxEnabled ?? true;
+
+    const hydrated = orderRows.map((o) => {
+      const items = itemsMap.get(o.id) ?? [];
+      const tbl = o.tableId ? tableMap.get(o.tableId) : undefined;
+      let fallbackSub = 0;
+      let fallbackTax = 0;
+      for (const item of items) {
+        const lineSub = Number(item.unitPrice) * item.quantity;
+        const lineDisc = Math.min(lineSub, Math.max(0, Number(item.discountAmount || 0)));
+        fallbackSub += lineSub;
+        if (taxEnabled) fallbackTax += Math.max(0, lineSub - lineDisc) * (Number(item.taxRate) / 100);
+      }
+      fallbackSub = round2(fallbackSub);
+      fallbackTax = round2(fallbackTax);
+
+      const savedSub = round2(Number(o.subtotal || 0));
+      const useSaved = savedSub > 0 || items.length === 0;
+      const subtotal = useSaved ? savedSub : fallbackSub;
+      const itemDiscountAmount = round2(Number(o.itemDiscountAmount || 0));
+      const billDiscountAmount = round2(Number(o.billDiscountAmount || 0));
+      const discountAmount = round2(Number(o.discountAmount || 0));
+      const additionalCharges = round2(Number(o.additionalCharges || 0));
+      const taxAmount = useSaved ? (taxEnabled ? round2(Number(o.taxAmount || 0)) : 0) : fallbackTax;
+      const cgstAmount = useSaved
+        ? taxEnabled
+          ? round2(Number(o.cgstAmount || round2(taxAmount / 2)))
+          : 0
+        : round2(taxAmount / 2);
+      const sgstAmount = useSaved
+        ? taxEnabled
+          ? round2(Number(o.sgstAmount || round2(taxAmount - cgstAmount)))
+          : 0
+        : round2(taxAmount - cgstAmount);
+      const total = useSaved && taxEnabled
+        ? round2(Number(o.totalAmount || 0))
+        : round2(Math.max(0, subtotal - discountAmount + taxAmount + additionalCharges));
+
+      return {
+        ...o,
+        tableNumber: tbl?.tableNumber ?? null,
+        tableName: o.tableId
+          ? tbl?.name || `Table #${o.tableId}`
+          : o.orderType === 'delivery'
+          ? 'Delivery'
+          : 'Counter / Takeaway',
+        manualDiscount: round2(Number(o.manualDiscount || 0)),
+        itemDiscountAmount,
+        billDiscountAmount,
+        discountAmount,
+        additionalCharges,
+        cgstAmount,
+        sgstAmount,
+        paymentMethod: o.paymentMethod || 'cash',
+        paymentStatus: o.paymentStatus || 'unpaid',
+        billId: o.billId ?? null,
+        billNumber: o.billNumber ?? '',
+        kotCount: Number(o.kotCount || 0),
+        lastKotAt: o.lastKotAt ?? null,
+        items,
+        subtotal,
+        taxAmount,
+        total,
+      };
+    });
+
+    res.json(hydrated);
+  } catch (error) {
+    console.error('Get orders error:', error);
+    res.status(500).json({ error: 'Failed to load kitchen orders' });
+  }
+});
+
+apiRouter.post('/orders', async (req: AuthRequest, res: Response) => {
+  try {
+    const {
+      orderId,
+      tableId,
+      orderType = 'takeaway',
+      customerId,
+      customerName = '',
+      customerPhone = '',
+      selectedOfferId,
+      manualDiscount = 0,
+      additionalCharges = 0,
+      paymentMethod = 'cash',
+      incrementKot = false,
+      notes = '',
+      status = 'new',
+      items,
+    } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'At least one item is required for an order' });
+    }
+
+    const rawCleanItems = items
+      .filter((i: any) => i && typeof i.productName === 'string' && Number(i.quantity) > 0)
+      .map((i: any) => {
+        const parsedNotes = parseLegacyItemDiscount(typeof i.notes === 'string' ? i.notes : '');
+        const rawDisc =
+          i.discountAmount !== undefined && i.discountAmount !== null
+            ? Number(i.discountAmount)
+            : parsedNotes.itemDiscount;
+        const qty = Math.max(1, Math.floor(Number(i.quantity)));
+        const price = Math.max(0, round2(Number(i.unitPrice || 0)));
+        const maxLine = round2(price * qty);
+        return {
+          productId: typeof i.productId === 'number' && i.productId > 0 ? i.productId : null,
+          productName: String(i.productName).trim(),
+          unitPrice: price.toFixed(2),
+          quantity: qty,
+          discountAmount: Math.min(maxLine, Math.max(0, round2(rawDisc || 0))).toFixed(2),
+          taxRate: round2(Number(i.taxRate ?? 5)).toFixed(2),
+          variantName: typeof i.variantName === 'string' ? i.variantName.trim().slice(0, 80) : '',
+          addonsJson: sanitizeAddons(i.addonsJson),
+          notes:
+            i.discountAmount !== undefined && i.discountAmount !== null
+              ? typeof i.notes === 'string'
+                ? i.notes.trim()
+                : ''
+              : parsedNotes.notes,
+        };
+      });
+
+    if (rawCleanItems.length === 0) {
+      return res.status(400).json({ error: 'Valid order items are required' });
+    }
+
+    const hasAnyDiscountInput =
+      rawCleanItems.some((i) => Number(i.discountAmount) > 0) ||
+      Number(manualDiscount || 0) > 0 ||
+      Boolean(selectedOfferId);
+
+    if (
+      hasAnyDiscountInput &&
+      req.actor?.role !== 'admin' &&
+      !req.actor?.permissions?.canDiscount
+    ) {
+      return res.status(403).json({ error: 'You do not have permission to apply discounts' });
+    }
+
+    const requestedProductIds = Array.from(
+      new Set(rawCleanItems.map((i) => i.productId).filter((id): id is number => id !== null))
+    );
+    let validProductIds = new Set<number>();
+    if (requestedProductIds.length > 0) {
+      try {
+        const prodRows = await db
+          .select({ id: products.id })
+          .from(products)
+          .where(inArray(products.id, requestedProductIds));
+        validProductIds = new Set(prodRows.map((p) => p.id));
+      } catch {
+        validProductIds = new Set<number>();
+      }
+    }
+    const cleanItems = rawCleanItems.map((i) => ({
+      ...i,
+      productId: i.productId !== null && validProductIds.has(i.productId) ? i.productId : null,
+    }));
+
+    const allowedStatuses = new Set(['new', 'open', 'preparing', 'ready', 'served', 'billing_pending', 'hold']);
+    const nextStatus = allowedStatuses.has(status) ? status : 'new';
+    const cleanType = orderType === 'dine_in' || orderType === 'delivery' ? orderType : 'takeaway';
+    const resolvedTableId = tableId ? parsePositiveId(String(tableId)) : null;
+    const requestedOrderId = orderId ? parsePositiveId(String(orderId)) : null;
+    const validPaymentMethods = new Set(['cash', 'upi', 'card', 'split', 'credit']);
+    const cleanPaymentMethod = validPaymentMethods.has(paymentMethod) ? paymentMethod : 'cash';
+    const requestedOfferId =
+      typeof selectedOfferId === 'number' && Number.isInteger(selectedOfferId) && selectedOfferId > 0
+        ? selectedOfferId
+        : null;
+
+    const cafeSettings = await getSettingsRow();
+    const taxEnabled = cafeSettings?.taxEnabled ?? true;
+    const empName = req.actor?.name || 'Staff';
+    const empId = req.actor?.employeeId ?? null;
+
+    const { savedOrder, savedItems, savedCustomer } = await withTransientRetry(() =>
+      db.transaction(async (tx) => {
+        if (resolvedTableId && nextStatus !== 'hold') {
+          await tx.execute(
+            sql`SELECT id FROM cafe_tables WHERE id = ${resolvedTableId} FOR UPDATE`
+          );
+        }
+
+        let existingOrder: typeof orders.$inferSelect | null = null;
+        if (requestedOrderId) {
+          const [found] = await tx
+            .select()
+            .from(orders)
+            .where(eq(orders.id, requestedOrderId))
+            .limit(1);
+          if (found && found.status !== 'completed' && found.status !== 'cancelled') {
+            existingOrder = found;
+          }
+        }
+
+        const resolvedCustomer = await resolveCustomerInTx(tx, {
+          customerId: typeof customerId === 'number' ? customerId : null,
+          customerName: typeof customerName === 'string' ? customerName : '',
+          customerPhone: typeof customerPhone === 'string' ? customerPhone : '',
+        });
+
+        const financials = await computeOrderFinancials(tx, {
+          items: cleanItems,
+          selectedOfferId: requestedOfferId,
+          manualDiscount: Number(manualDiscount || 0),
+          additionalCharges: Number(additionalCharges || 0),
+          taxEnabled,
+        });
+
+        const persistedCustomerName =
+          (typeof customerName === 'string' ? customerName.trim() : '') || resolvedCustomer?.name || '';
+        const persistedCustomerPhone =
+          (typeof customerPhone === 'string' ? customerPhone.trim() : '') || resolvedCustomer?.phone || '';
+        const now = new Date();
+        const prevKotCount = existingOrder ? Number(existingOrder.kotCount || 0) : 0;
+        const nextKotCount = incrementKot || nextStatus === 'new' ? prevKotCount + 1 : prevKotCount;
+        const nextLastKotAt = incrementKot || nextStatus === 'new' ? now : existingOrder?.lastKotAt ?? null;
+
+        let targetOrder: typeof orders.$inferSelect;
+        if (existingOrder) {
+          const [updated] = await tx
+            .update(orders)
+            .set({
+              tableId: resolvedTableId,
+              orderType: cleanType,
+              customerId: resolvedCustomer?.id ?? null,
+              customerName: persistedCustomerName,
+              customerPhone: persistedCustomerPhone,
+              selectedOfferId: financials.validOfferId,
+              manualDiscount: financials.manualDiscount.toFixed(2),
+              itemDiscountAmount: financials.itemDiscountAmount.toFixed(2),
+              billDiscountAmount: financials.billDiscountAmount.toFixed(2),
+              discountAmount: financials.discountAmount.toFixed(2),
+              additionalCharges: financials.additionalCharges.toFixed(2),
+              subtotal: financials.subtotal.toFixed(2),
+              cgstAmount: financials.cgstAmount.toFixed(2),
+              sgstAmount: financials.sgstAmount.toFixed(2),
+              taxAmount: financials.taxAmount.toFixed(2),
+              totalAmount: financials.totalAmount.toFixed(2),
+              paymentMethod: cleanPaymentMethod,
+              kotCount: nextKotCount,
+              lastKotAt: nextLastKotAt,
+              status: nextStatus,
+              notes: typeof notes === 'string' ? notes.trim() : '',
+              updatedAt: now,
+            })
+            .where(eq(orders.id, existingOrder.id))
+            .returning();
+          targetOrder = updated;
+          await tx.delete(orderItems).where(eq(orderItems.orderId, existingOrder.id));
+        } else {
+          const orderNum =
+            nextStatus === 'hold'
+              ? `HLD-${Date.now().toString().slice(-6)}-${Math.floor(10 + Math.random() * 89)}`
+              : `KOT-${Date.now().toString().slice(-6)}-${Math.floor(10 + Math.random() * 89)}`;
+
+          const [inserted] = await tx
+            .insert(orders)
+            .values({
+              orderNumber: orderNum,
+              tableId: resolvedTableId,
+              orderType: cleanType,
+              employeeId: empId,
+              employeeName: empName,
+              customerId: resolvedCustomer?.id ?? null,
+              customerName: persistedCustomerName,
+              customerPhone: persistedCustomerPhone,
+              selectedOfferId: financials.validOfferId,
+              manualDiscount: financials.manualDiscount.toFixed(2),
+              itemDiscountAmount: financials.itemDiscountAmount.toFixed(2),
+              billDiscountAmount: financials.billDiscountAmount.toFixed(2),
+              discountAmount: financials.discountAmount.toFixed(2),
+              additionalCharges: financials.additionalCharges.toFixed(2),
+              subtotal: financials.subtotal.toFixed(2),
+              cgstAmount: financials.cgstAmount.toFixed(2),
+              sgstAmount: financials.sgstAmount.toFixed(2),
+              taxAmount: financials.taxAmount.toFixed(2),
+              totalAmount: financials.totalAmount.toFixed(2),
+              paymentMethod: cleanPaymentMethod,
+              paymentStatus: 'unpaid',
+              kotCount: nextKotCount,
+              lastKotAt: nextLastKotAt,
+              status: nextStatus,
+              notes: typeof notes === 'string' ? notes.trim() : '',
+              updatedAt: now,
+            })
+            .returning();
+          targetOrder = inserted;
+        }
+
+        const insertedItems = await tx
+          .insert(orderItems)
+          .values(
+            cleanItems.map((it) => ({
+              orderId: targetOrder.id,
+              ...it,
+            }))
+          )
+          .returning();
+
+        if (resolvedTableId && nextStatus !== 'hold') {
+          await tx
+            .update(cafeTables)
+            .set({
+              status: nextStatus === 'billing_pending' ? 'billing_pending' : 'occupied',
+              currentOrderId: targetOrder.id,
+              updatedAt: now,
+            })
+            .where(eq(cafeTables.id, resolvedTableId));
+        }
+
+        return {
+          savedOrder: targetOrder,
+          savedItems: insertedItems,
+          savedCustomer: Boolean(resolvedCustomer),
+        };
+      })
+    );
+
+    broadcastSync(
+      savedCustomer ? ['orders', 'tables', 'loyalty'] : ['orders', 'tables'],
+      empName
+    );
+    res.status(requestedOrderId ? 200 : 201).json({
+      ...savedOrder,
+      manualDiscount: round2(Number(savedOrder.manualDiscount || 0)),
+      itemDiscountAmount: round2(Number(savedOrder.itemDiscountAmount || 0)),
+      billDiscountAmount: round2(Number(savedOrder.billDiscountAmount || 0)),
+      discountAmount: round2(Number(savedOrder.discountAmount || 0)),
+      additionalCharges: round2(Number(savedOrder.additionalCharges || 0)),
+      cgstAmount: round2(Number(savedOrder.cgstAmount || 0)),
+      sgstAmount: round2(Number(savedOrder.sgstAmount || 0)),
+      subtotal: round2(Number(savedOrder.subtotal || 0)),
+      taxAmount: round2(Number(savedOrder.taxAmount || 0)),
+      total: round2(Number(savedOrder.totalAmount || 0)),
+      items: savedItems,
+    });
+  } catch (error) {
+    console.error('Create/update order error:', error);
+    res.status(500).json({ error: 'Failed to save order' });
+  }
+});
+
+apiRouter.patch('/orders/:id/status', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID' });
+
+    const nextStatus = String(req.body?.status || '').trim();
+    const valid = new Set([
+      'new',
+      'open',
+      'preparing',
+      'ready',
+      'served',
+      'billing_pending',
+      'hold',
+      'completed',
+      'cancelled',
+    ]);
+    if (!valid.has(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid order status' });
+    }
+
+    const [existing] = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Order not found' });
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(orders)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(orders.id, id));
+
+      if (nextStatus === 'cancelled' || nextStatus === 'completed' || nextStatus === 'hold') {
+        await tx
+          .update(cafeTables)
+          .set({ status: 'available', currentOrderId: null, updatedAt: new Date() })
+          .where(eq(cafeTables.currentOrderId, id));
+      } else if (nextStatus === 'billing_pending' && existing.tableId) {
+        await tx
+          .update(cafeTables)
+          .set({ status: 'billing_pending', updatedAt: new Date() })
+          .where(eq(cafeTables.currentOrderId, id));
+      }
+    });
+
+    broadcastSync(['orders', 'tables'], req.actor?.name);
+    res.json({ ok: true, id, status: nextStatus });
+  } catch (error) {
+    console.error('Update order status error:', error);
+    res.status(500).json({ error: 'Failed to update order status' });
   }
 });
 
@@ -928,15 +1931,53 @@ apiRouter.get('/menu', async (_req: AuthRequest, res: Response) => {
     } catch (seedErr) {
       console.warn('seedMenuIfEmpty warning in GET /menu:', seedErr);
     }
-    const [categories, items] = await withTransientRetry(() =>
+    const prodCols = await getTableColumns('products');
+    const hasCol = (c: string) => prodCols.size === 0 || prodCols.has(c);
+
+    const productShape: Record<string, any> = {
+      id: products.id,
+      categoryId: products.categoryId,
+      name: products.name,
+      description: products.description,
+      price: products.price,
+      taxRate: products.taxRate,
+      isVeg: products.isVeg,
+      available: products.available,
+      createdAt: products.createdAt,
+    };
+    if (hasCol('image_url')) productShape.imageUrl = products.imageUrl;
+    if (hasCol('short_code')) productShape.shortCode = products.shortCode;
+    if (hasCol('is_favorite')) productShape.isFavorite = products.isFavorite;
+    if (hasCol('variants')) productShape.variants = products.variants;
+    if (hasCol('addons')) productShape.addons = products.addons;
+    if (hasCol('track_inventory')) productShape.trackInventory = products.trackInventory;
+    if (hasCol('stock_quantity')) productShape.stockQuantity = products.stockQuantity;
+    if (hasCol('low_stock_threshold')) productShape.lowStockThreshold = products.lowStockThreshold;
+    if (hasCol('unit')) productShape.unit = products.unit;
+
+    const [categories, rawItems] = await withTransientRetry(() =>
       Promise.all([
         db
           .select()
           .from(menuCategories)
           .orderBy(menuCategories.sortOrder, menuCategories.id),
-        db.select().from(products).orderBy(products.id),
+        db.select(productShape).from(products).orderBy(products.id),
       ])
     );
+
+    const items = rawItems.map((p: any) => ({
+      ...p,
+      shortCode: p.shortCode || '',
+      isFavorite: Boolean(p.isFavorite),
+      imageUrl: p.imageUrl || '',
+      variants: Array.isArray(p.variants) ? p.variants : [],
+      addons: Array.isArray(p.addons) ? p.addons : [],
+      trackInventory: Boolean(p.trackInventory),
+      stockQuantity: p.stockQuantity ?? '0.00',
+      lowStockThreshold: p.lowStockThreshold ?? '5.00',
+      unit: p.unit || 'pcs',
+    }));
+
     res.json({ categories, products: items });
   } catch (error) {
     console.error('Get menu error:', error);
@@ -963,6 +2004,30 @@ apiRouter.post('/menu/categories', requirePermission('canManageSettings'), async
   } catch (error) {
     console.error('Create category error:', error);
     res.status(500).json({ error: 'Failed to create category' });
+  }
+});
+
+apiRouter.post('/menu/categories/reorder', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const orderedIds = Array.isArray(req.body?.orderedIds)
+      ? req.body.orderedIds.map((v: any) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)
+      : [];
+    if (orderedIds.length === 0) {
+      return res.status(400).json({ error: 'orderedIds array is required' });
+    }
+    await db.transaction(async (tx) => {
+      for (let idx = 0; idx < orderedIds.length; idx += 1) {
+        await tx
+          .update(menuCategories)
+          .set({ sortOrder: idx + 1 })
+          .where(eq(menuCategories.id, orderedIds[idx]));
+      }
+    });
+    broadcastSync(['menu'], req.actor?.name);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Reorder categories error:', error);
+    res.status(500).json({ error: 'Failed to reorder categories' });
   }
 });
 
@@ -1007,7 +2072,24 @@ apiRouter.delete('/menu/categories/:id', requirePermission('canManageSettings'),
 
 apiRouter.post('/menu/products', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
   try {
-    const { categoryId, name, description, price, taxRate, isVeg, available } = req.body || {};
+    const {
+      categoryId,
+      name,
+      shortCode,
+      description,
+      imageUrl,
+      price,
+      taxRate,
+      isVeg,
+      isFavorite,
+      available,
+      variants,
+      addons,
+      trackInventory,
+      stockQuantity,
+      lowStockThreshold,
+      unit,
+    } = req.body || {};
     if (typeof name !== 'string' || !name.trim() || Number(price) < 0) {
       return res.status(400).json({ error: 'Valid product name and price are required' });
     }
@@ -1016,11 +2098,20 @@ apiRouter.post('/menu/products', requirePermission('canManageSettings'), async (
       .values({
         categoryId: categoryId ? Number(categoryId) : null,
         name: name.trim(),
+        shortCode: typeof shortCode === 'string' ? shortCode.trim().toUpperCase().slice(0, 24) : '',
         description: typeof description === 'string' ? description.trim() : '',
+        imageUrl: sanitizeImageUrl(imageUrl),
         price: round2(Number(price)).toFixed(2),
         taxRate: round2(Number(taxRate ?? 5)).toFixed(2),
         isVeg: isVeg !== false,
+        isFavorite: Boolean(isFavorite),
         available: available !== false,
+        variants: sanitizeVariants(variants),
+        addons: sanitizeAddons(addons),
+        trackInventory: Boolean(trackInventory),
+        stockQuantity: Math.max(0, round2(Number(stockQuantity ?? 0))).toFixed(2),
+        lowStockThreshold: Math.max(0, round2(Number(lowStockThreshold ?? 5))).toFixed(2),
+        unit: typeof unit === 'string' && unit.trim() ? unit.trim().slice(0, 20) : 'pcs',
       })
       .returning();
     broadcastSync(['menu'], req.actor?.name);
@@ -1035,21 +2126,57 @@ apiRouter.put('/menu/products/:id', requirePermission('canManageSettings'), asyn
   try {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid product ID' });
-    const { categoryId, name, description, price, taxRate, isVeg, available } = req.body || {};
+    const {
+      categoryId,
+      name,
+      shortCode,
+      description,
+      imageUrl,
+      price,
+      taxRate,
+      isVeg,
+      isFavorite,
+      available,
+      variants,
+      addons,
+      trackInventory,
+      stockQuantity,
+      lowStockThreshold,
+      unit,
+    } = req.body || {};
     if (typeof name !== 'string' || !name.trim() || Number(price) < 0) {
       return res.status(400).json({ error: 'Valid product name and price are required' });
     }
+    const updatePayload: Record<string, any> = {
+      categoryId: categoryId ? Number(categoryId) : null,
+      name: name.trim(),
+      description: typeof description === 'string' ? description.trim() : '',
+      price: round2(Number(price)).toFixed(2),
+      taxRate: round2(Number(taxRate ?? 5)).toFixed(2),
+      isVeg: isVeg !== false,
+      available: available !== false,
+    };
+    if (shortCode !== undefined) {
+      updatePayload.shortCode = typeof shortCode === 'string' ? shortCode.trim().toUpperCase().slice(0, 24) : '';
+    }
+    if (isFavorite !== undefined) updatePayload.isFavorite = Boolean(isFavorite);
+    if (imageUrl !== undefined) updatePayload.imageUrl = sanitizeImageUrl(imageUrl);
+    if (variants !== undefined) updatePayload.variants = sanitizeVariants(variants);
+    if (addons !== undefined) updatePayload.addons = sanitizeAddons(addons);
+    if (trackInventory !== undefined) updatePayload.trackInventory = Boolean(trackInventory);
+    if (stockQuantity !== undefined) {
+      updatePayload.stockQuantity = Math.max(0, round2(Number(stockQuantity))).toFixed(2);
+    }
+    if (lowStockThreshold !== undefined) {
+      updatePayload.lowStockThreshold = Math.max(0, round2(Number(lowStockThreshold))).toFixed(2);
+    }
+    if (typeof unit === 'string' && unit.trim()) {
+      updatePayload.unit = unit.trim().slice(0, 20);
+    }
+
     const updated = await db
       .update(products)
-      .set({
-        categoryId: categoryId ? Number(categoryId) : null,
-        name: name.trim(),
-        description: typeof description === 'string' ? description.trim() : '',
-        price: round2(Number(price)).toFixed(2),
-        taxRate: round2(Number(taxRate ?? 5)).toFixed(2),
-        isVeg: isVeg !== false,
-        available: available !== false,
-      })
+      .set(updatePayload)
       .where(eq(products.id, id))
       .returning();
     if (!updated[0]) return res.status(404).json({ error: 'Product not found' });
@@ -1058,6 +2185,75 @@ apiRouter.put('/menu/products/:id', requirePermission('canManageSettings'), asyn
   } catch (error) {
     console.error('Update product error:', error);
     res.status(500).json({ error: 'Failed to update menu item' });
+  }
+});
+
+apiRouter.patch('/menu/products/:id/favorite', async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID' });
+    const [existing] = await db.select().from(products).where(eq(products.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
+
+    const nextFav = typeof req.body?.isFavorite === 'boolean' ? req.body.isFavorite : !existing.isFavorite;
+    const [updated] = await db
+      .update(products)
+      .set({ isFavorite: nextFav })
+      .where(eq(products.id, id))
+      .returning();
+    broadcastSync(['menu'], req.actor?.name);
+    res.json(updated);
+  } catch (error) {
+    console.error('Toggle favorite error:', error);
+    res.status(500).json({ error: 'Failed to update favorite status' });
+  }
+});
+
+apiRouter.patch('/menu/products/:id/stock', async (req: AuthRequest, res: Response) => {
+  try {
+    if (
+      req.actor?.role !== 'admin' &&
+      !req.actor?.permissions?.canManagePurchases &&
+      !req.actor?.permissions?.canManageSettings
+    ) {
+      return res.status(403).json({ error: 'Permission required to update inventory stock' });
+    }
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID' });
+
+    const [existing] = await db.select().from(products).where(eq(products.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
+
+    const { available, trackInventory, stockQuantity, lowStockThreshold, unit, delta } = req.body || {};
+    const updateData: Record<string, any> = {};
+
+    if (typeof available === 'boolean') updateData.available = available;
+    if (typeof trackInventory === 'boolean') updateData.trackInventory = trackInventory;
+    if (typeof delta === 'number' && Number.isFinite(delta)) {
+      const nextQty = Math.max(0, round2(Number(existing.stockQuantity || 0) + delta));
+      updateData.stockQuantity = nextQty.toFixed(2);
+      updateData.trackInventory = true;
+    } else if (stockQuantity !== undefined) {
+      updateData.stockQuantity = Math.max(0, round2(Number(stockQuantity))).toFixed(2);
+    }
+    if (lowStockThreshold !== undefined) {
+      updateData.lowStockThreshold = Math.max(0, round2(Number(lowStockThreshold))).toFixed(2);
+    }
+    if (typeof unit === 'string' && unit.trim()) {
+      updateData.unit = unit.trim().slice(0, 20);
+    }
+
+    const [updated] = await db
+      .update(products)
+      .set(updateData)
+      .where(eq(products.id, id))
+      .returning();
+
+    broadcastSync(['menu'], req.actor?.name);
+    res.json(updated);
+  } catch (error) {
+    console.error('Update stock error:', error);
+    res.status(500).json({ error: 'Failed to update product stock' });
   }
 });
 
@@ -1207,6 +2403,7 @@ async function getBillSelectShape() {
     billCols.has('loyalty_discount_amount') &&
     billCols.has('loyalty_points_earned') &&
     billCols.has('loyalty_points_redeemed');
+  const hasAdditionalCharges = billCols.has('additional_charges');
 
   return {
     shape: {
@@ -1232,6 +2429,7 @@ async function getBillSelectShape() {
       billedAt: bills.billedAt,
       createdAt: bills.createdAt,
       ...(hasCustId ? { customerId: bills.customerId } : {}),
+      ...(hasAdditionalCharges ? { additionalCharges: bills.additionalCharges } : {}),
       ...(hasLoyaltyCols
         ? {
             loyaltyDiscountAmount: bills.loyaltyDiscountAmount,
@@ -1242,6 +2440,7 @@ async function getBillSelectShape() {
     },
     hasCustId,
     hasLoyaltyCols,
+    hasAdditionalCharges,
   };
 }
 
@@ -1249,6 +2448,7 @@ function normalizeBillRow(row: any): typeof bills.$inferSelect {
   return {
     ...row,
     customerId: row?.customerId ?? null,
+    additionalCharges: row?.additionalCharges ?? '0.00',
     loyaltyDiscountAmount: row?.loyaltyDiscountAmount ?? '0.00',
     loyaltyPointsEarned: row?.loyaltyPointsEarned ?? 0,
     loyaltyPointsRedeemed: row?.loyaltyPointsRedeemed ?? 0,
@@ -1355,6 +2555,24 @@ async function hydrateBills(billRows: Array<typeof bills.$inferSelect>) {
     paymentsMap.set(pay.billId, arr);
   }
 
+  const orderIds = Array.from(
+    new Set(billRows.map((b) => b.orderId).filter((oid): oid is number => oid !== null && oid > 0))
+  );
+  const orderTypeMap = new Map<number, string>();
+  if (orderIds.length > 0) {
+    try {
+      const ordRows = await db
+        .select({ id: orders.id, orderType: orders.orderType })
+        .from(orders)
+        .where(inArray(orders.id, orderIds));
+      for (const o of ordRows) {
+        if (o.orderType) orderTypeMap.set(o.id, o.orderType);
+      }
+    } catch {
+      // ignore non-fatal orderType lookup error
+    }
+  }
+
   return billRows.map((b) => {
     let customerFavouriteFood: string | null = null;
     let customerLastOrderFood: string | null = null;
@@ -1369,8 +2587,17 @@ async function hydrateBills(billRows: Array<typeof bills.$inferSelect>) {
       customerLastOrderFood = summary.lastOrderedFood;
     }
 
+    const resolvedOrderType =
+      (b.orderId ? orderTypeMap.get(b.orderId) : undefined) ??
+      (b.tableId != null
+        ? 'dine_in'
+        : /delivery/i.test(b.tableName || '')
+        ? 'delivery'
+        : 'takeaway');
+
     return {
       ...b,
+      orderType: resolvedOrderType,
       customerPointsBalance:
         b.customerId != null ? (customerBalanceMap.get(b.customerId) ?? null) : null,
       customerFavouriteFood,
@@ -1405,14 +2632,19 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
     const {
       tableId,
       orderId,
+      orderType,
       customerId,
       customerName,
       customerPhone,
       items,
+      selectedOfferId,
+      manualDiscount = 0,
       discountAmount = 0,
+      additionalCharges = 0,
       paymentMethod,
       cashAmount = 0,
       upiAmount = 0,
+      cardAmount = 0,
       notes = '',
       employeeId,
       employeeName,
@@ -1423,19 +2655,12 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'At least one item is required to generate a bill' });
     }
 
-    const discount = Math.max(0, round2(Number(discountAmount || 0)));
-    if (discount > 0 && req.actor?.role !== 'admin' && !req.actor?.permissions?.canDiscount) {
-      return res.status(403).json({ error: 'You do not have permission to apply discounts' });
-    }
-
-    const validMethods = ['cash', 'upi', 'split', 'credit'];
-    if (!validMethods.includes(paymentMethod)) {
-      return res.status(400).json({ error: 'Invalid payment method' });
-    }
-
+    const extraCharges = Math.max(0, round2(Number(additionalCharges || 0)));
     const taxEnabled = cafeSettings?.taxEnabled ?? true;
     let subtotal = 0;
-    let rawTax = 0;
+    let itemDiscountSum = 0;
+    let rawTaxAfterItemDisc = 0;
+    let rawTaxBeforeDisc = 0;
 
     const preparedItems = items
       .filter((i: any) => i && typeof i.productName === 'string' && Number(i.quantity) > 0)
@@ -1443,19 +2668,34 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
         const qty = Math.max(1, Math.floor(Number(i.quantity)));
         const price = Math.max(0, round2(Number(i.unitPrice || 0)));
         const rate = taxEnabled ? Math.max(0, round2(Number(i.taxRate ?? cafeSettings?.defaultTaxRate ?? 5))) : 0;
+        const parsedNotes = parseLegacyItemDiscount(typeof i.notes === 'string' ? i.notes : '');
+        const rawItemDisc =
+          i.discountAmount !== undefined && i.discountAmount !== null
+            ? Number(i.discountAmount)
+            : parsedNotes.itemDiscount;
         const lineSub = round2(price * qty);
-        const lineTax = round2(lineSub * (rate / 100));
+        const itemDisc = Math.min(lineSub, Math.max(0, round2(rawItemDisc || 0)));
+        const netLine = Math.max(0, round2(lineSub - itemDisc));
+        const lineTax = round2(netLine * (rate / 100));
         subtotal += lineSub;
-        rawTax += lineTax;
+        itemDiscountSum += itemDisc;
+        rawTaxAfterItemDisc += netLine * (rate / 100);
+        rawTaxBeforeDisc += lineSub * (rate / 100);
         return {
           productId: typeof i.productId === 'number' ? i.productId : null,
           productName: String(i.productName).trim(),
           quantity: qty,
           unitPrice: price.toFixed(2),
+          discountAmount: itemDisc.toFixed(2),
           taxRate: rate.toFixed(2),
           taxAmount: lineTax.toFixed(2),
-          lineTotal: round2(lineSub + lineTax).toFixed(2),
-          notes: typeof i.notes === 'string' ? i.notes.trim() : '',
+          lineTotal: round2(netLine + lineTax).toFixed(2),
+          notes:
+            i.discountAmount !== undefined && i.discountAmount !== null
+              ? typeof i.notes === 'string'
+                ? i.notes.trim()
+                : ''
+              : parsedNotes.notes,
         };
       });
 
@@ -1464,9 +2704,20 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
     }
 
     subtotal = round2(subtotal);
-    const cappedDiscount = Math.min(discount, subtotal);
+    itemDiscountSum = round2(itemDiscountSum);
+    const requestedDiscount = Math.max(0, round2(Number(discountAmount || 0)));
+    const cappedDiscount = Math.min(subtotal, Math.max(itemDiscountSum, requestedDiscount));
+    const billLevelDiscount = Math.max(0, round2(cappedDiscount - itemDiscountSum));
 
-    // Determine employee attribution safely (validate FK so deleted employee IDs never fail)
+    if (cappedDiscount > 0 && req.actor?.role !== 'admin' && !req.actor?.permissions?.canDiscount) {
+      return res.status(403).json({ error: 'You do not have permission to apply discounts' });
+    }
+
+    const validMethods = ['cash', 'upi', 'card', 'split', 'credit'];
+    if (!validMethods.includes(paymentMethod)) {
+      return res.status(400).json({ error: 'Invalid payment method' });
+    }
+
     const candidateEmpId =
       typeof employeeId === 'number' && Number.isInteger(employeeId) && employeeId > 0
         ? employeeId
@@ -1492,9 +2743,13 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
       billEmpName = employeeName.trim();
     }
 
-    // Lookup table name if tableId provided
     let resolvedTableId: number | null = null;
-    let tableName = 'Counter / Takeaway';
+    let tableName =
+      orderType === 'delivery'
+        ? 'Delivery'
+        : orderType === 'takeaway'
+        ? 'Takeaway'
+        : 'Counter / Takeaway';
     if (tableId) {
       const tblShape = await getCafeTableSelectShape();
       const [tbl]: any[] = await db
@@ -1523,7 +2778,7 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
     const loyaltyPointsPerBill = Math.max(0, Math.floor(Number(cafeSettings?.loyaltyPointsPerBill ?? 5)));
     const loyaltyMinBillAmount = Math.max(0, Number(cafeSettings?.loyaltyMinBillAmount ?? 150));
 
-    const [{ shape: billSelectShape, hasCustId: hasBillCustId, hasLoyaltyCols: hasBillLoyaltyCols }, customerCols, loyaltyTxCols, orderCols, tableCols] =
+    const [{ shape: billSelectShape, hasCustId: hasBillCustId, hasLoyaltyCols: hasBillLoyaltyCols, hasAdditionalCharges: hasBillAdditionalCharges }, customerCols, loyaltyTxCols, orderCols, tableCols] =
       await Promise.all([
         getBillSelectShape(),
         getTableColumns('customers'),
@@ -1532,76 +2787,65 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
         getTableColumns('cafe_tables'),
       ]);
 
-    let validOrderId: number | null = null;
-    if (orderId && Number(orderId) > 0) {
-      const [ordRow] = await db
-        .select({ id: orders.id })
-        .from(orders)
-        .where(eq(orders.id, Number(orderId)))
-        .limit(1);
-      if (ordRow) validOrderId = ordRow.id;
-    }
+    const requestedOrderId = orderId && Number(orderId) > 0 ? Number(orderId) : null;
 
     const createdBill = await withTransientRetry(() =>
       db.transaction(async (tx) => {
-        // Resolve or save customer whenever customerId or phone is provided
-        let targetCustomer: typeof customers.$inferSelect | null = null;
-        if (customerCols.size > 0) {
-          if (typeof customerId === 'number' && customerId > 0) {
-            const [foundById] = await tx
-              .select()
-              .from(customers)
-              .where(eq(customers.id, customerId))
-              .limit(1);
-            if (foundById) targetCustomer = foundById;
-          }
-          if (!targetCustomer && cleanPhone) {
-            const [foundByPhone] = await tx
-              .select()
-              .from(customers)
-              .where(eq(customers.phone, cleanPhone))
-              .limit(1);
-            if (foundByPhone) {
-              targetCustomer = foundByPhone;
-            } else {
-              const [createdCustomer] = await tx
-                .insert(customers)
-                .values({
-                  name: cleanName || 'Guest',
-                  phone: cleanPhone,
-                  email: '',
-                  pointsBalance: 0,
-                  lifetimePointsEarned: 0,
-                  lifetimePointsRedeemed: 0,
-                  totalSpent: '0.00',
-                  visitsCount: 0,
-                  notes: '',
-                })
-                .returning();
-              targetCustomer = createdCustomer;
-            }
-          }
-
-          if (targetCustomer && cleanName && cleanName !== targetCustomer.name) {
-            const [renamed] = await tx
-              .update(customers)
-              .set({ name: cleanName, updatedAt: new Date() })
-              .where(eq(customers.id, targetCustomer.id))
-              .returning();
-            if (renamed) targetCustomer = renamed;
+        // Lock table and/or order to prevent double billing from concurrent clicks
+        let validOrderId: number | null = null;
+        if (resolvedTableId) {
+          const lockTblRes: any = await tx.execute(
+            sql`SELECT id, current_order_id FROM cafe_tables WHERE id = ${resolvedTableId} FOR UPDATE`
+          );
+          const lockedTbl = lockTblRes?.rows?.[0];
+          if (!requestedOrderId && lockedTbl?.current_order_id) {
+            validOrderId = Number(lockedTbl.current_order_id);
           }
         }
+        if (requestedOrderId) {
+          validOrderId = requestedOrderId;
+        }
+        if (validOrderId) {
+          const lockOrdRes: any = await tx.execute(
+            sql`SELECT id, status, bill_id FROM orders WHERE id = ${validOrderId} FOR UPDATE`
+          );
+          const lockedOrd = lockOrdRes?.rows?.[0];
+          if (!lockedOrd) {
+            validOrderId = null;
+          } else if (lockedOrd.status === 'completed' || lockedOrd.bill_id) {
+            const err: any = new Error('This order has already been billed and settled.');
+            err.status = 409;
+            throw err;
+          }
+        }
+
+        const targetCustomer =
+          customerCols.size > 0
+            ? await resolveCustomerInTx(tx, {
+                customerId: typeof customerId === 'number' ? customerId : null,
+                customerName: cleanName,
+                customerPhone: cleanPhone,
+              })
+            : null;
 
         const redeemPts = 0;
         const loyaltyDiscount = 0;
 
-        const discountFactor =
-          subtotal > 0 ? Math.max(0, subtotal - cappedDiscount) / subtotal : 1;
-        const taxAmount = round2(rawTax * discountFactor);
-        const totalAmount = round2(Math.max(0, subtotal - cappedDiscount + taxAmount));
+        const afterItemDisc = Math.max(0, round2(subtotal - itemDiscountSum));
+        const taxAmount =
+          itemDiscountSum > 0
+            ? round2(
+                rawTaxAfterItemDisc *
+                  (afterItemDisc > 0 ? Math.max(0, afterItemDisc - billLevelDiscount) / afterItemDisc : 1)
+              )
+            : round2(rawTaxBeforeDisc * (subtotal > 0 ? Math.max(0, subtotal - cappedDiscount) / subtotal : 1));
+        const cgstAmount = round2(taxAmount / 2);
+        const sgstAmount = round2(taxAmount - cgstAmount);
+        const totalAmount = round2(Math.max(0, subtotal - cappedDiscount + taxAmount + extraCharges));
 
         let cashPaid = 0;
         let upiPaid = 0;
+        let cardPaid = 0;
 
         if (paymentMethod === 'cash') {
           cashPaid =
@@ -1613,10 +2857,16 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
             upiAmount !== undefined && upiAmount !== null && Number(upiAmount) >= 0
               ? Math.min(totalAmount, round2(Number(upiAmount)))
               : totalAmount;
+        } else if (paymentMethod === 'card') {
+          cardPaid =
+            cardAmount !== undefined && cardAmount !== null && Number(cardAmount) >= 0
+              ? Math.min(totalAmount, round2(Number(cardAmount)))
+              : totalAmount;
         } else if (paymentMethod === 'split') {
           cashPaid = Math.max(0, round2(Number(cashAmount || 0)));
           upiPaid = Math.max(0, round2(Number(upiAmount || 0)));
-          if (round2(cashPaid + upiPaid) > totalAmount + 0.01) {
+          cardPaid = Math.max(0, round2(Number(cardAmount || 0)));
+          if (round2(cashPaid + upiPaid + cardPaid) > totalAmount + 0.01) {
             const err: any = new Error('Split payment total cannot exceed Grand Total');
             err.status = 400;
             throw err;
@@ -1624,9 +2874,10 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
         } else if (paymentMethod === 'credit') {
           cashPaid = 0;
           upiPaid = 0;
+          cardPaid = 0;
         }
 
-        const paidAmount = round2(cashPaid + upiPaid);
+        const paidAmount = round2(cashPaid + upiPaid + cardPaid);
         const outstandingAmount = Math.max(0, round2(totalAmount - paidAmount));
         const paymentStatus =
           outstandingAmount <= 0.01 ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid';
@@ -1663,6 +2914,9 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
         ];
         if (hasBillCustId) {
           billEntries.push(['customer_id', targetCustomer?.id ?? null]);
+        }
+        if (hasBillAdditionalCharges) {
+          billEntries.push(['additional_charges', extraCharges.toFixed(2)]);
         }
         if (hasBillLoyaltyCols) {
           billEntries.push(['loyalty_discount_amount', loyaltyDiscount.toFixed(2)]);
@@ -1707,6 +2961,32 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
           });
         }
 
+        if (cardPaid > 0) {
+          await tx.insert(payments).values({
+            billId: insertedBill.id,
+            amount: cardPaid.toFixed(2),
+            method: 'card',
+            collectedByEmployeeId: billEmpId,
+            collectedByName: billEmpName,
+            notes: 'Bill settlement (Card)',
+          });
+        }
+
+        const prodCols = await getTableColumns('products');
+        if (prodCols.has('track_inventory') && prodCols.has('stock_quantity')) {
+          const qtyByProd = new Map<number, number>();
+          for (const it of preparedItems) {
+            if (it.productId) {
+              qtyByProd.set(it.productId, (qtyByProd.get(it.productId) ?? 0) + it.quantity);
+            }
+          }
+          for (const [pid, qtySold] of qtyByProd.entries()) {
+            await tx.execute(
+              sql`UPDATE products SET stock_quantity = GREATEST(0, COALESCE(stock_quantity, 0) - ${qtySold}) WHERE id = ${pid} AND track_inventory = true`
+            );
+          }
+        }
+
         if (targetCustomer) {
           const nextBalance = Math.max(0, targetCustomer.pointsBalance - redeemPts + earnedPoints);
           await tx
@@ -1747,9 +3027,31 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
         }
 
         if (validOrderId) {
-          const orderDoneSet: Record<string, any> = { status: 'completed' };
+          const now = new Date();
+          const orderDoneSet: Record<string, any> = {
+            status: 'completed',
+            customerId: targetCustomer?.id ?? null,
+            customerName: cleanName || targetCustomer?.name || '',
+            customerPhone: cleanPhone || targetCustomer?.phone || '',
+            selectedOfferId:
+              typeof selectedOfferId === 'number' && selectedOfferId > 0 ? selectedOfferId : null,
+            manualDiscount: Math.max(0, round2(Number(manualDiscount || 0))).toFixed(2),
+            itemDiscountAmount: itemDiscountSum.toFixed(2),
+            billDiscountAmount: billLevelDiscount.toFixed(2),
+            discountAmount: cappedDiscount.toFixed(2),
+            additionalCharges: extraCharges.toFixed(2),
+            subtotal: subtotal.toFixed(2),
+            cgstAmount: cgstAmount.toFixed(2),
+            sgstAmount: sgstAmount.toFixed(2),
+            taxAmount: taxAmount.toFixed(2),
+            totalAmount: totalAmount.toFixed(2),
+            paymentMethod,
+            paymentStatus,
+            billId: insertedBill.id,
+            billNumber: insertedBill.billNumber,
+          };
           if (orderCols.size === 0 || orderCols.has('updated_at')) {
-            orderDoneSet.updatedAt = new Date();
+            orderDoneSet.updatedAt = now;
           }
           await tx
             .update(orders)
@@ -1777,7 +3079,7 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
 
     const [hydrated] = await hydrateBills([createdBill]);
 
-    broadcastSync(['bills', 'tables', 'orders', 'loyalty'], billEmpName);
+    broadcastSync(['bills', 'tables', 'orders', 'loyalty', 'menu'], billEmpName);
     if (sendToLaptopPrinter) {
       broadcastSync(['bills'], billEmpName, {
         type: 'print:bill',
@@ -1788,8 +3090,8 @@ apiRouter.post('/bills', async (req: AuthRequest, res: Response) => {
 
     res.status(201).json(hydrated);
   } catch (error: any) {
-    if (error?.status === 400) {
-      return res.status(400).json({ error: error.message });
+    if (error?.status === 400 || error?.status === 409) {
+      return res.status(error.status).json({ error: error.message });
     }
     console.error('Create bill error:', error);
     const info = extractErrorCode(error);
@@ -1814,6 +3116,7 @@ apiRouter.post('/bills/:id/payments', async (req: AuthRequest, res: Response) =>
       paymentMethod,
       cashAmount = 0,
       upiAmount = 0,
+      cardAmount = 0,
       reference = '',
       notes = '',
       employeeId,
@@ -1834,19 +3137,23 @@ apiRouter.post('/bills/:id/payments', async (req: AuthRequest, res: Response) =>
     const mode = paymentMethod || method;
     let cashPay = 0;
     let upiPay = 0;
+    let cardPay = 0;
 
     if (mode === 'split') {
       cashPay = Math.max(0, round2(Number(cashAmount || 0)));
       upiPay = Math.max(0, round2(Number(upiAmount || 0)));
+      cardPay = Math.max(0, round2(Number(cardAmount || 0)));
     } else if (mode === 'cash') {
       cashPay = round2(Number(amount !== undefined && amount !== '' ? amount : cashAmount || 0));
     } else if (mode === 'upi') {
       upiPay = round2(Number(amount !== undefined && amount !== '' ? amount : upiAmount || 0));
+    } else if (mode === 'card') {
+      cardPay = round2(Number(amount !== undefined && amount !== '' ? amount : cardAmount || 0));
     } else {
-      return res.status(400).json({ error: 'Payment method must be cash, upi, or split' });
+      return res.status(400).json({ error: 'Payment method must be cash, upi, card, or split' });
     }
 
-    const payAmt = round2(cashPay + upiPay);
+    const payAmt = round2(cashPay + upiPay + cardPay);
     if (payAmt <= 0) {
       return res.status(400).json({ error: 'Payment amount must be greater than 0' });
     }
@@ -1902,13 +3209,25 @@ apiRouter.post('/bills/:id/payments', async (req: AuthRequest, res: Response) =>
           });
         }
 
+        if (cardPay > 0) {
+          await tx.insert(payments).values({
+            billId: bill.id,
+            amount: cardPay.toFixed(2),
+            method: 'card',
+            reference: typeof reference === 'string' ? reference.trim() : '',
+            collectedByEmployeeId: collectorId,
+            collectedByName: collectorName,
+            notes: typeof notes === 'string' && notes.trim() ? notes.trim() : 'Bill settlement (Card)',
+          });
+        }
+
         const prevPaid = round2(Number(bill.paidAmount));
         const newPaid = round2(prevPaid + payAmt);
         const netDue = Math.max(0, round2(Number(bill.totalAmount) - Number(bill.refundAmount) - newPaid));
         const newStatus = netDue <= 0.01 ? 'paid' : 'partial';
 
-        const settledMethod =
-          cashPay > 0 && upiPay > 0 ? 'split' : cashPay > 0 ? 'cash' : 'upi';
+        const activeMethods = [cashPay > 0 ? 'cash' : null, upiPay > 0 ? 'upi' : null, cardPay > 0 ? 'card' : null].filter(Boolean);
+        const settledMethod = activeMethods.length > 1 ? 'split' : (activeMethods[0] as string) || 'cash';
         const nextPaymentMethod =
           prevPaid <= 0.01 && newStatus === 'paid'
             ? settledMethod
@@ -1925,6 +3244,17 @@ apiRouter.post('/bills/:id/payments', async (req: AuthRequest, res: Response) =>
             paymentMethod: nextPaymentMethod,
           })
           .where(eq(bills.id, bill.id));
+
+        if (bill.orderId) {
+          await tx
+            .update(orders)
+            .set({
+              paymentStatus: newStatus,
+              paymentMethod: nextPaymentMethod,
+              updatedAt: new Date(),
+            })
+            .where(eq(orders.id, bill.orderId));
+        }
       })
     );
 
@@ -2097,8 +3427,25 @@ apiRouter.get('/reports/daily', async (req: AuthRequest, res: Response) => {
         };
       });
 
+    const cardCollections = datePayments
+      .filter((p) => p.method === 'card')
+      .map((p) => {
+        const b = billById.get(p.billId);
+        return {
+          id: p.id,
+          billId: p.billId,
+          billNumber: b?.billNumber || `#${p.billId}`,
+          paidAt: p.paidAt,
+          tableName: b?.tableName || 'Counter',
+          employeeName: p.collectedByName || b?.employeeName || 'Staff',
+          amount: Number(p.amount),
+          notes: p.notes || '',
+        };
+      });
+
     const totalCashReceived = round2(cashCollections.reduce((s, r) => s + r.amount, 0));
     const totalUpiReceived = round2(upiCollections.reduce((s, r) => s + r.amount, 0));
+    const totalCardReceived = round2(cardCollections.reduce((s, r) => s + r.amount, 0));
     const totalSales = round2(dateBills.reduce((s, b) => s + Number(b.totalAmount) - Number(b.refundAmount), 0));
     const totalDiscounts = round2(dateBills.reduce((s, b) => s + Number(b.discountAmount), 0));
     const totalRefunds = round2(dateBills.reduce((s, b) => s + Number(b.refundAmount), 0));
@@ -2107,11 +3454,13 @@ apiRouter.get('/reports/daily', async (req: AuthRequest, res: Response) => {
       date: selectedDate,
       upiCollections,
       cashCollections,
+      cardCollections,
       bills: await hydrateBills(dateBills),
       totals: {
         cashReceived: totalCashReceived,
         upiReceived: totalUpiReceived,
-        totalCollected: round2(totalCashReceived + totalUpiReceived),
+        cardReceived: totalCardReceived,
+        totalCollected: round2(totalCashReceived + totalUpiReceived + totalCardReceived),
         totalSales,
         totalBills: dateBills.length,
         totalDiscounts,
@@ -2570,12 +3919,13 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
     const today = getTodayIST();
 
     const { shape: billSelectShape } = await getBillSelectShape();
-    const [rawBills, allPayments, allPurchases, allExpenses, allIncomes] = await Promise.all([
-      db.select(billSelectShape).from(bills).orderBy(desc(bills.billedAt)),
+    const [rawBills, allPayments, allPurchases, allExpenses, allIncomes, allOrders] = await Promise.all([
+      db.select(billSelectShape).from(bills).orderBy(desc(bills.billedAt), desc(bills.id)),
       db.select().from(payments),
       db.select().from(purchases).orderBy(desc(purchases.purchaseDate), desc(purchases.id)),
       db.select().from(expenses),
       db.select().from(otherIncomes),
+      db.select({ id: orders.id, status: orders.status, createdAt: orders.createdAt }).from(orders),
     ]);
     const allBills = rawBills.map(normalizeBillRow);
 
@@ -2594,7 +3944,18 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
     const todaysUpiCollection = round2(
       todayPayments.filter((p) => p.method === 'upi').reduce((s, p) => s + Number(p.amount), 0)
     );
+    const todaysCardCollection = round2(
+      todayPayments.filter((p) => p.method === 'card').reduce((s, p) => s + Number(p.amount), 0)
+    );
     const totalBillsGenerated = todayBills.length;
+    const averageOrderValue = totalBillsGenerated > 0 ? round2(todaysTotalSales / totalBillsGenerated) : 0;
+
+    const pendingOrderStatuses = new Set(['new', 'open', 'preparing', 'ready', 'billing_pending']);
+    const pendingOrdersCount = allOrders.filter((o) => pendingOrderStatuses.has(o.status)).length;
+    const cancelledOrdersCount = allOrders.filter(
+      (o) => o.status === 'cancelled' && toISTDateKey(o.createdAt) === today
+    ).length;
+
     const totalExpensesToday = round2(todayExpenses.reduce((s, e) => s + Number(e.amount), 0));
     const totalPurchasesToday = round2(todayPurchases.reduce((s, p) => s + Number(p.totalAmount), 0));
     const totalOtherIncomeToday = round2(todayIncomes.reduce((s, i) => s + Number(i.amount), 0));
@@ -2610,7 +3971,7 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
     );
 
     // Daily chart: last 14 days
-    const dailyChart: Array<{ label: string; date: string; sales: number; cash: number; upi: number }> = [];
+    const dailyChart: Array<{ label: string; date: string; sales: number; cash: number; upi: number; card: number }> = [];
     for (let i = 13; i >= 0; i--) {
       const dKey = getDateDaysAgoIST(i);
       const daySales = round2(
@@ -2628,12 +3989,18 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
           .filter((p) => toISTDateKey(p.paidAt) === dKey && p.method === 'upi')
           .reduce((s, p) => s + Number(p.amount), 0)
       );
+      const dayCard = round2(
+        allPayments
+          .filter((p) => toISTDateKey(p.paidAt) === dKey && p.method === 'card')
+          .reduce((s, p) => s + Number(p.amount), 0)
+      );
       dailyChart.push({
         label: dKey.slice(5),
         date: dKey,
         sales: daySales,
         cash: dayCash,
         upi: dayUpi,
+        card: dayCard,
       });
     }
 
@@ -2671,7 +4038,6 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
       monthlyChart.push({ label, month: ym, sales: mSales });
     }
 
-    // Payment method breakdown (all-time vs today: provide today + 30-day)
     const thirtyDaysAgo = getDateDaysAgoIST(30);
     const recentPayments = allPayments.filter((p) => toISTDateKey(p.paidAt) >= thirtyDaysAgo);
     const cash30 = round2(
@@ -2680,13 +4046,22 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
     const upi30 = round2(
       recentPayments.filter((p) => p.method === 'upi').reduce((s, p) => s + Number(p.amount), 0)
     );
+    const card30 = round2(
+      recentPayments.filter((p) => p.method === 'card').reduce((s, p) => s + Number(p.amount), 0)
+    );
+
+    const recentBillsHydrated = await hydrateBills(allBills.slice(0, 10));
 
     res.json({
       kpis: {
         todaysTotalSales,
         todaysCashCollection,
         todaysUpiCollection,
+        todaysCardCollection,
         totalBillsGenerated,
+        averageOrderValue,
+        pendingOrdersCount,
+        cancelledOrdersCount,
         totalExpensesToday,
         totalPurchasesToday,
         pendingSalePayments,
@@ -2700,10 +4075,11 @@ apiRouter.get('/dashboard', async (_req: AuthRequest, res: Response) => {
         paymentBreakdown30d: {
           cash: cash30,
           upi: upi30,
+          card: card30,
           outstanding: pendingSalePayments,
         },
       },
-      recentBills: allBills.slice(0, 6),
+      recentBills: recentBillsHydrated,
       recentPurchases: allPurchases.slice(0, 6),
     });
   } catch (error) {
@@ -2770,7 +4146,10 @@ apiRouter.get('/reports/financial', async (req: AuthRequest, res: Response) => {
     const upiSalesCollected = round2(
       periodPayments.filter((p) => p.method === 'upi').reduce((s, p) => s + Number(p.amount), 0)
     );
-    const totalSalesCollected = round2(cashSalesCollected + upiSalesCollected);
+    const cardSalesCollected = round2(
+      periodPayments.filter((p) => p.method === 'card').reduce((s, p) => s + Number(p.amount), 0)
+    );
+    const totalSalesCollected = round2(cashSalesCollected + upiSalesCollected + cardSalesCollected);
     const creditReceivablesInPeriod = round2(
       periodBills.reduce((s, b) => s + Number(b.outstandingAmount), 0)
     );
@@ -2837,6 +4216,7 @@ apiRouter.get('/reports/financial', async (req: AuthRequest, res: Response) => {
         totalSales: billedSales,
         cashCollected: cashSalesCollected,
         upiCollected: upiSalesCollected,
+        cardCollected: cardSalesCollected,
         totalCollected: totalSalesCollected,
         creditReceivables: creditReceivablesInPeriod,
         otherIncome: otherIncomeTotal,
@@ -2863,6 +4243,348 @@ apiRouter.get('/reports/financial', async (req: AuthRequest, res: Response) => {
   } catch (error) {
     console.error('Financial report error:', error);
     res.status(500).json({ error: 'Failed to generate Profit & Loss report' });
+  }
+});
+
+// ============================================================
+// ANALYTICS & DETAILED REPORTS (Product, Category, GST, Payment, Orders)
+// ============================================================
+apiRouter.get('/reports/analytics', async (req: AuthRequest, res: Response) => {
+  try {
+    const today = getTodayIST();
+    const from =
+      typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from)
+        ? req.query.from
+        : getDateDaysAgoIST(29);
+    const to =
+      typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to)
+        ? req.query.to
+        : today;
+
+    const { shape: billSelectShape } = await getBillSelectShape();
+    const [rawBills, allPayments, allOrders, allProducts, allCategories] = await Promise.all([
+      db.select(billSelectShape).from(bills).orderBy(desc(bills.billedAt), desc(bills.id)),
+      db.select().from(payments),
+      db.select().from(orders),
+      db.select({ id: products.id, categoryId: products.categoryId, name: products.name }).from(products),
+      db.select().from(menuCategories),
+    ]);
+
+    const allBills = rawBills.map(normalizeBillRow);
+    const periodBills = allBills.filter((b) => {
+      const dk = toISTDateKey(b.billedAt);
+      return dk >= from && dk <= to;
+    });
+    const periodPayments = allPayments.filter((p) => {
+      const dk = toISTDateKey(p.paidAt);
+      return dk >= from && dk <= to;
+    });
+    const periodOrders = allOrders.filter((o) => {
+      const dk = toISTDateKey(o.createdAt);
+      return dk >= from && dk <= to;
+    });
+
+    const billIds = periodBills.map((b) => b.id);
+    const periodBillItems =
+      billIds.length > 0
+        ? await db.select().from(billItems).where(inArray(billItems.billId, billIds))
+        : [];
+
+    const catMap = new Map(allCategories.map((c) => [c.id, c.name]));
+    const prodCategoryMap = new Map<number, string>();
+    const prodNameCategoryMap = new Map<string, string>();
+    for (const p of allProducts) {
+      const catName = (p.categoryId ? catMap.get(p.categoryId) : null) || 'Uncategorized';
+      prodCategoryMap.set(p.id, catName);
+      prodNameCategoryMap.set(p.name.trim().toLowerCase(), catName);
+    }
+
+    const productAgg = new Map<
+      string,
+      { productName: string; categoryName: string; quantity: number; revenue: number; taxAmount: number; billSet: Set<number> }
+    >();
+    const categoryAgg = new Map<string, { categoryName: string; quantity: number; revenue: number }>();
+    const gstAgg = new Map<string, { taxRate: number; taxableAmount: number; taxAmount: number; totalAmount: number }>();
+
+    for (const item of periodBillItems) {
+      const baseName = item.productName.split(' (')[0].trim();
+      const catName =
+        (item.productId ? prodCategoryMap.get(item.productId) : null) ||
+        prodNameCategoryMap.get(baseName.toLowerCase()) ||
+        'Other';
+      const lineSub = round2(Number(item.unitPrice) * item.quantity);
+      const lineTax = round2(Number(item.taxAmount));
+      const lineTotal = round2(Number(item.lineTotal));
+
+      const pKey = item.productName.trim();
+      const curP = productAgg.get(pKey) ?? {
+        productName: pKey,
+        categoryName: catName,
+        quantity: 0,
+        revenue: 0,
+        taxAmount: 0,
+        billSet: new Set<number>(),
+      };
+      curP.quantity += item.quantity;
+      curP.revenue = round2(curP.revenue + lineTotal);
+      curP.taxAmount = round2(curP.taxAmount + lineTax);
+      curP.billSet.add(item.billId);
+      productAgg.set(pKey, curP);
+
+      const curC = categoryAgg.get(catName) ?? { categoryName: catName, quantity: 0, revenue: 0 };
+      curC.quantity += item.quantity;
+      curC.revenue = round2(curC.revenue + lineTotal);
+      categoryAgg.set(catName, curC);
+
+      const rateVal = round2(Number(item.taxRate || 0));
+      const rateKey = rateVal.toFixed(2);
+      const curG = gstAgg.get(rateKey) ?? {
+        taxRate: rateVal,
+        taxableAmount: 0,
+        taxAmount: 0,
+        totalAmount: 0,
+      };
+      curG.taxableAmount = round2(curG.taxableAmount + lineSub);
+      curG.taxAmount = round2(curG.taxAmount + lineTax);
+      curG.totalAmount = round2(curG.totalAmount + lineTotal);
+      gstAgg.set(rateKey, curG);
+    }
+
+    const totalSales = round2(periodBills.reduce((s, b) => s + Number(b.totalAmount), 0));
+    const totalRefunds = round2(periodBills.reduce((s, b) => s + Number(b.refundAmount), 0));
+    const netSales = round2(totalSales - totalRefunds);
+    const totalTax = round2(periodBills.reduce((s, b) => s + Number(b.taxAmount), 0));
+    const totalDiscounts = round2(
+      periodBills.reduce((s, b) => s + Number(b.discountAmount) + Number(b.loyaltyDiscountAmount || 0), 0)
+    );
+    const outstandingAmount = round2(periodBills.reduce((s, b) => s + Number(b.outstandingAmount), 0));
+    const cashCollected = round2(
+      periodPayments.filter((p) => p.method === 'cash').reduce((s, p) => s + Number(p.amount), 0)
+    );
+    const upiCollected = round2(
+      periodPayments.filter((p) => p.method === 'upi').reduce((s, p) => s + Number(p.amount), 0)
+    );
+    const cardCollected = round2(
+      periodPayments.filter((p) => p.method === 'card').reduce((s, p) => s + Number(p.amount), 0)
+    );
+
+    const paymentBreakdown = [
+      {
+        method: 'cash',
+        label: 'Cash',
+        amount: cashCollected,
+        count: periodPayments.filter((p) => p.method === 'cash').length,
+      },
+      {
+        method: 'upi',
+        label: 'UPI / Online',
+        amount: upiCollected,
+        count: periodPayments.filter((p) => p.method === 'upi').length,
+      },
+      {
+        method: 'card',
+        label: 'Card',
+        amount: cardCollected,
+        count: periodPayments.filter((p) => p.method === 'card').length,
+      },
+      {
+        method: 'credit',
+        label: 'Pending / Credit Due',
+        amount: outstandingAmount,
+        count: periodBills.filter((b) => Number(b.outstandingAmount) > 0.01).length,
+      },
+    ];
+
+    const dateSet = new Set<string>();
+    for (const b of periodBills) dateSet.add(toISTDateKey(b.billedAt));
+    for (const p of periodPayments) dateSet.add(toISTDateKey(p.paidAt));
+    const dailyTrend = Array.from(dateSet)
+      .sort()
+      .map((dk) => {
+        const dBills = periodBills.filter((b) => toISTDateKey(b.billedAt) === dk);
+        const dPays = periodPayments.filter((p) => toISTDateKey(p.paidAt) === dk);
+        return {
+          date: dk,
+          sales: round2(dBills.reduce((s, b) => s + Number(b.totalAmount) - Number(b.refundAmount), 0)),
+          orders: dBills.length,
+          cash: round2(dPays.filter((p) => p.method === 'cash').reduce((s, p) => s + Number(p.amount), 0)),
+          upi: round2(dPays.filter((p) => p.method === 'upi').reduce((s, p) => s + Number(p.amount), 0)),
+          card: round2(dPays.filter((p) => p.method === 'card').reduce((s, p) => s + Number(p.amount), 0)),
+        };
+      });
+
+    res.json({
+      from,
+      to,
+      summary: {
+        totalSales,
+        netSales,
+        totalTax,
+        totalDiscounts,
+        totalRefunds,
+        totalBills: periodBills.length,
+        averageOrderValue: periodBills.length > 0 ? round2(netSales / periodBills.length) : 0,
+        cashCollected,
+        upiCollected,
+        cardCollected,
+        outstandingAmount,
+        totalOrders: periodOrders.length,
+        completedOrders: periodOrders.filter((o) => o.status === 'completed').length,
+        cancelledOrders: periodOrders.filter((o) => o.status === 'cancelled').length,
+      },
+      productSales: Array.from(productAgg.values())
+        .map((p) => ({
+          productName: p.productName,
+          categoryName: p.categoryName,
+          quantity: p.quantity,
+          revenue: p.revenue,
+          taxAmount: p.taxAmount,
+          orderCount: p.billSet.size,
+        }))
+        .sort((a, b) => b.revenue - a.revenue),
+      categorySales: Array.from(categoryAgg.values()).sort((a, b) => b.revenue - a.revenue),
+      paymentBreakdown,
+      gstBreakdown: Array.from(gstAgg.values()).sort((a, b) => a.taxRate - b.taxRate),
+      dailyTrend,
+      orders: periodOrders.slice(0, 100),
+    });
+  } catch (error) {
+    console.error('Analytics report error:', error);
+    res.status(500).json({ error: 'Failed to generate analytics report' });
+  }
+});
+
+// ============================================================
+// OFFERS & DISCOUNTS
+// ============================================================
+apiRouter.get('/offers', async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await db.select().from(offers).orderBy(desc(offers.id));
+    res.json(rows);
+  } catch (error) {
+    console.error('Get offers error:', error);
+    res.status(500).json({ error: 'Failed to load offers' });
+  }
+});
+
+apiRouter.post('/offers', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const {
+      title,
+      code,
+      discountType = 'percent',
+      discountValue,
+      minOrderAmount = 0,
+      maxDiscountAmount = 0,
+      active = true,
+      description = '',
+    } = req.body || {};
+
+    if (!title || typeof title !== 'string' || !title.trim()) {
+      return res.status(400).json({ error: 'Offer title is required' });
+    }
+    if (!code || typeof code !== 'string' || !code.trim()) {
+      return res.status(400).json({ error: 'Offer code is required' });
+    }
+    const val = round2(Number(discountValue || 0));
+    if (val <= 0) return res.status(400).json({ error: 'Discount value must be greater than 0' });
+    if (discountType === 'percent' && val > 100) {
+      return res.status(400).json({ error: 'Percentage discount cannot exceed 100%' });
+    }
+
+    const [created] = await db
+      .insert(offers)
+      .values({
+        title: title.trim(),
+        code: code.trim().toUpperCase(),
+        discountType: discountType === 'flat' ? 'flat' : 'percent',
+        discountValue: val.toFixed(2),
+        minOrderAmount: Math.max(0, round2(Number(minOrderAmount || 0))).toFixed(2),
+        maxDiscountAmount: Math.max(0, round2(Number(maxDiscountAmount || 0))).toFixed(2),
+        active: active !== false,
+        description: typeof description === 'string' ? description.trim() : '',
+      })
+      .returning();
+
+    broadcastSync(['offers'], req.actor?.name);
+    res.status(201).json(created);
+  } catch (error: any) {
+    console.error('Create offer error:', error);
+    if (error?.code === '23505') {
+      return res.status(409).json({ error: 'Offer code already exists' });
+    }
+    res.status(500).json({ error: 'Failed to create offer' });
+  }
+});
+
+apiRouter.put('/offers/:id', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid offer ID' });
+
+    const [existing] = await db.select().from(offers).where(eq(offers.id, id)).limit(1);
+    if (!existing) return res.status(404).json({ error: 'Offer not found' });
+
+    const {
+      title,
+      code,
+      discountType,
+      discountValue,
+      minOrderAmount,
+      maxDiscountAmount,
+      active,
+      description,
+    } = req.body || {};
+
+    const nextType = discountType === 'flat' ? 'flat' : discountType === 'percent' ? 'percent' : existing.discountType;
+    const nextVal = discountValue !== undefined ? round2(Number(discountValue)) : Number(existing.discountValue);
+    if (nextVal <= 0) return res.status(400).json({ error: 'Discount value must be greater than 0' });
+    if (nextType === 'percent' && nextVal > 100) {
+      return res.status(400).json({ error: 'Percentage discount cannot exceed 100%' });
+    }
+
+    const [updated] = await db
+      .update(offers)
+      .set({
+        title: typeof title === 'string' && title.trim() ? title.trim() : existing.title,
+        code: typeof code === 'string' && code.trim() ? code.trim().toUpperCase() : existing.code,
+        discountType: nextType,
+        discountValue: nextVal.toFixed(2),
+        minOrderAmount:
+          minOrderAmount !== undefined
+            ? Math.max(0, round2(Number(minOrderAmount))).toFixed(2)
+            : existing.minOrderAmount,
+        maxDiscountAmount:
+          maxDiscountAmount !== undefined
+            ? Math.max(0, round2(Number(maxDiscountAmount))).toFixed(2)
+            : existing.maxDiscountAmount,
+        active: typeof active === 'boolean' ? active : existing.active,
+        description: typeof description === 'string' ? description.trim() : existing.description,
+      })
+      .where(eq(offers.id, id))
+      .returning();
+
+    broadcastSync(['offers'], req.actor?.name);
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Update offer error:', error);
+    if (error?.code === '23505') {
+      return res.status(409).json({ error: 'Offer code already exists' });
+    }
+    res.status(500).json({ error: 'Failed to update offer' });
+  }
+});
+
+apiRouter.delete('/offers/:id', requirePermission('canManageSettings'), async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid offer ID' });
+    await db.delete(offers).where(eq(offers.id, id));
+    broadcastSync(['offers'], req.actor?.name);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Delete offer error:', error);
+    res.status(500).json({ error: 'Failed to delete offer' });
   }
 });
 
@@ -3038,6 +4760,9 @@ apiRouter.get('/reports/employees', async (req: AuthRequest, res: Response) => {
       const upiCollected = round2(
         empPayments.filter((p) => p.method === 'upi').reduce((s, p) => s + Number(p.amount), 0)
       );
+      const cardCollected = round2(
+        empPayments.filter((p) => p.method === 'card').reduce((s, p) => s + Number(p.amount), 0)
+      );
       return {
         employeeId: emp.id,
         name: emp.name,
@@ -3047,7 +4772,8 @@ apiRouter.get('/reports/employees', async (req: AuthRequest, res: Response) => {
         totalSales,
         cashCollected,
         upiCollected,
-        totalCollected: round2(cashCollected + upiCollected),
+        cardCollected,
+        totalCollected: round2(cashCollected + upiCollected + cardCollected),
       };
     });
 
@@ -3471,6 +5197,10 @@ apiRouter.put('/settings', requirePermission('canManageSettings'), async (req: A
           : current.billPrefix,
       updatedAt: new Date(),
     };
+    if (sCols.has('fssai_number')) {
+      updateValues.fssaiNumber =
+        typeof b.fssaiNumber === 'string' ? b.fssaiNumber.trim().slice(0, 40) : current.fssaiNumber;
+    }
     if (sCols.has('loyalty_enabled')) {
       updateValues.loyaltyEnabled =
         typeof b.loyaltyEnabled === 'boolean' ? b.loyaltyEnabled : current.loyaltyEnabled;
@@ -3522,6 +5252,7 @@ apiRouter.get('/backup/export', requirePermission('canManageSettings'), async (r
       purchasePaymentRows,
       expenseRows,
       otherIncomeRows,
+      offerRows,
     ] = await Promise.all([
       db.select().from(settings).orderBy(settings.id),
       db.select().from(cafeTables).orderBy(cafeTables.tableNumber),
@@ -3539,13 +5270,14 @@ apiRouter.get('/backup/export', requirePermission('canManageSettings'), async (r
       db.select().from(purchasePayments).orderBy(purchasePayments.id),
       db.select().from(expenses).orderBy(expenses.id),
       db.select().from(otherIncomes).orderBy(otherIncomes.id),
+      db.select().from(offers).orderBy(offers.id),
     ]);
 
     const safeEmployees = employeeRows.map(({ passwordHash: _ph, ...rest }) => rest);
 
     res.json({
       app: 'KIAAN CAFE',
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
       exportedBy: req.actor?.name || 'Admin',
       data: {
@@ -3565,6 +5297,7 @@ apiRouter.get('/backup/export', requirePermission('canManageSettings'), async (r
         purchasePayments: purchasePaymentRows,
         expenses: expenseRows,
         otherIncomes: otherIncomeRows,
+        offers: offerRows,
       },
     });
   } catch (error) {
@@ -3627,6 +5360,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
       purchasePayments: d.purchasePayments as any[],
       expenses: d.expenses as any[],
       otherIncomes: d.otherIncomes as any[],
+      offers: Array.isArray(d.offers) ? (d.offers as any[]) : [],
     };
 
     await db.transaction(async (tx) => {
@@ -3659,6 +5393,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
       await tx.delete(purchases);
       await tx.delete(expenses);
       await tx.delete(otherIncomes);
+      await tx.delete(offers);
       await tx.delete(settings);
       await tx.delete(employees);
 
@@ -3711,6 +5446,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
           phone: String(s.phone ?? ''),
           email: String(s.email ?? ''),
           gstin: String(s.gstin ?? ''),
+          fssaiNumber: String(s.fssaiNumber ?? ''),
           logoUrl: String(s.logoUrl ?? '/src/assets/images/kiaan_logo.png'),
           defaultTaxRate: Number(s.defaultTaxRate ?? 5).toFixed(2),
           taxEnabled: s.taxEnabled !== false,
@@ -3765,10 +5501,17 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
             categoryId: p.categoryId ? Number(p.categoryId) : null,
             name: String(p.name),
             description: String(p.description ?? ''),
+            imageUrl: sanitizeImageUrl(p.imageUrl),
             price: Number(p.price ?? 0).toFixed(2),
             taxRate: Number(p.taxRate ?? 5).toFixed(2),
             isVeg: p.isVeg !== false,
             available: p.available !== false,
+            variants: sanitizeVariants(p.variants),
+            addons: sanitizeAddons(p.addons),
+            trackInventory: Boolean(p.trackInventory),
+            stockQuantity: Number(p.stockQuantity ?? 0).toFixed(2),
+            lowStockThreshold: Number(p.lowStockThreshold ?? 5).toFixed(2),
+            unit: String(p.unit || 'pcs'),
             createdAt: toDate(p.createdAt),
           }))
         );
@@ -3797,8 +5540,26 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
             orderType: String(o.orderType ?? 'dine_in'),
             employeeId: o.employeeId ? Number(o.employeeId) : null,
             employeeName: String(o.employeeName ?? 'Staff'),
+            customerId: o.customerId ? Number(o.customerId) : null,
             customerName: String(o.customerName ?? ''),
             customerPhone: String(o.customerPhone ?? ''),
+            selectedOfferId: o.selectedOfferId ? Number(o.selectedOfferId) : null,
+            manualDiscount: Number(o.manualDiscount ?? 0).toFixed(2),
+            itemDiscountAmount: Number(o.itemDiscountAmount ?? 0).toFixed(2),
+            billDiscountAmount: Number(o.billDiscountAmount ?? 0).toFixed(2),
+            discountAmount: Number(o.discountAmount ?? 0).toFixed(2),
+            additionalCharges: Number(o.additionalCharges ?? 0).toFixed(2),
+            subtotal: Number(o.subtotal ?? 0).toFixed(2),
+            cgstAmount: Number(o.cgstAmount ?? 0).toFixed(2),
+            sgstAmount: Number(o.sgstAmount ?? 0).toFixed(2),
+            taxAmount: Number(o.taxAmount ?? 0).toFixed(2),
+            totalAmount: Number(o.totalAmount ?? 0).toFixed(2),
+            paymentMethod: String(o.paymentMethod ?? 'cash'),
+            paymentStatus: String(o.paymentStatus ?? 'unpaid'),
+            billId: o.billId ? Number(o.billId) : null,
+            billNumber: String(o.billNumber ?? ''),
+            kotCount: Math.max(0, Math.trunc(Number(o.kotCount ?? 0))),
+            lastKotAt: o.lastKotAt ? toDate(o.lastKotAt) : null,
             status: String(o.status ?? 'open'),
             notes: String(o.notes ?? ''),
             createdAt: toDate(o.createdAt),
@@ -3816,7 +5577,10 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
             productName: String(oi.productName),
             unitPrice: Number(oi.unitPrice ?? 0).toFixed(2),
             quantity: Math.max(1, Number(oi.quantity ?? 1)),
+            discountAmount: Number(oi.discountAmount ?? 0).toFixed(2),
             taxRate: Number(oi.taxRate ?? 5).toFixed(2),
+            variantName: String(oi.variantName ?? ''),
+            addonsJson: sanitizeAddons(oi.addonsJson),
             notes: String(oi.notes ?? ''),
             createdAt: toDate(oi.createdAt),
           }))
@@ -3841,6 +5605,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
             loyaltyDiscountAmount: Number(b.loyaltyDiscountAmount ?? 0).toFixed(2),
             loyaltyPointsEarned: Math.max(0, Math.trunc(Number(b.loyaltyPointsEarned ?? 0))),
             loyaltyPointsRedeemed: Math.max(0, Math.trunc(Number(b.loyaltyPointsRedeemed ?? 0))),
+            additionalCharges: Number(b.additionalCharges ?? 0).toFixed(2),
             taxAmount: Number(b.taxAmount ?? 0).toFixed(2),
             totalAmount: Number(b.totalAmount ?? 0).toFixed(2),
             paidAmount: Number(b.paidAmount ?? 0).toFixed(2),
@@ -3864,6 +5629,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
             productName: String(bi.productName),
             quantity: Math.max(1, Number(bi.quantity ?? 1)),
             unitPrice: Number(bi.unitPrice ?? 0).toFixed(2),
+            discountAmount: Number(bi.discountAmount ?? 0).toFixed(2),
             taxRate: Number(bi.taxRate ?? 5).toFixed(2),
             taxAmount: Number(bi.taxAmount ?? 0).toFixed(2),
             lineTotal: Number(bi.lineTotal ?? 0).toFixed(2),
@@ -3970,6 +5736,23 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
         );
       }
 
+      if (backupData.offers.length > 0) {
+        await tx.insert(offers).values(
+          backupData.offers.map((of) => ({
+            id: Number(of.id),
+            title: String(of.title || 'Offer'),
+            code: String(of.code || `OFFER-${of.id}`).toUpperCase(),
+            discountType: of.discountType === 'flat' ? 'flat' : 'percent',
+            discountValue: Number(of.discountValue ?? 0).toFixed(2),
+            minOrderAmount: Number(of.minOrderAmount ?? 0).toFixed(2),
+            maxDiscountAmount: Number(of.maxDiscountAmount ?? 0).toFixed(2),
+            active: of.active !== false,
+            description: String(of.description ?? ''),
+            createdAt: toDate(of.createdAt),
+          }))
+        );
+      }
+
       // Reset PostgreSQL serial sequences to avoid primary key collisions after restore
       const sequenceTables = [
         'employees',
@@ -3988,6 +5771,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
         'purchase_payments',
         'expenses',
         'other_incomes',
+        'offers',
       ];
       for (const tbl of sequenceTables) {
         await tx.execute(
@@ -3999,7 +5783,7 @@ apiRouter.post('/backup/restore', requirePermission('canManageSettings'), async 
     });
 
     broadcastSync(
-      ['tables', 'orders', 'bills', 'purchases', 'expenses', 'incomes', 'menu', 'employees', 'settings', 'loyalty'],
+      ['tables', 'orders', 'bills', 'purchases', 'expenses', 'incomes', 'menu', 'employees', 'settings', 'loyalty', 'offers'],
       req.actor?.name
     );
 

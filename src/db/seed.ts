@@ -252,17 +252,33 @@ async function runSeed() {
     console.warn('Settings seed skipped:', err);
   }
 
-  // 2. Ensure 7 Cafe Tables exist
+  // 2. Ensure 7 Cafe Tables + Takeaway 1 & Takeaway 2 exist
   try {
     const existingTables = await db.select({ count: sql<number>`count(*)::int` }).from(cafeTables);
     if ((existingTables[0]?.count ?? 0) === 0) {
-      const tableRows = Array.from({ length: 7 }, (_, idx) => ({
-        tableNumber: idx + 1,
-        name: `Table ${idx + 1}`,
-        capacity: idx < 4 ? 4 : idx === 6 ? 6 : 2,
-        status: 'available',
-        currentOrderId: null,
-      }));
+      const tableRows = [
+        ...Array.from({ length: 7 }, (_, idx) => ({
+          tableNumber: idx + 1,
+          name: `Table ${idx + 1}`,
+          capacity: idx < 4 ? 4 : idx === 6 ? 6 : 2,
+          status: 'available',
+          currentOrderId: null,
+        })),
+        {
+          tableNumber: 8,
+          name: 'Takeaway 1',
+          capacity: 1,
+          status: 'available',
+          currentOrderId: null,
+        },
+        {
+          tableNumber: 9,
+          name: 'Takeaway 2',
+          capacity: 1,
+          status: 'available',
+          currentOrderId: null,
+        },
+      ];
       await db.insert(cafeTables).values(tableRows).onConflictDoNothing();
     }
   } catch (err) {

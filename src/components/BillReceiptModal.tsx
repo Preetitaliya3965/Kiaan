@@ -1,326 +1,270 @@
-import { useEffect } from 'react';
-import { Download, Printer, X } from 'lucide-react';
-import { formatDateIST, formatINR, formatTimeIST } from '../lib/format.ts';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, Download, Printer, X, ZoomIn } from 'lucide-react';
+import { formatDateIST } from '../lib/format.ts';
 import { downloadBillPDF } from '../lib/pdf.ts';
-import type { Bill, CafeSettings } from '../types.ts';
+import {
+  normalizePaperWidth,
+  ReceiptPrintPortal,
+  triggerThermalPrint,
+  type PrintPaperWidth,
+} from '../lib/printPortal.ts';
+import { ThermalBillReceipt, ThermalKotReceipt } from './ThermalBillReceipt.tsx';
+import type { ActiveOrder, Bill, CafeSettings } from '../types.ts';
 
 interface BillReceiptModalProps {
   bill: Bill;
   settings: CafeSettings;
   autoPrint?: boolean;
+  initialPrintNotice?: string | null;
   onClose: () => void;
 }
 
-export function BillReceiptModal({ bill, settings, autoPrint = false, onClose }: BillReceiptModalProps) {
+export function BillReceiptModal({
+  bill,
+  settings,
+  autoPrint = false,
+  initialPrintNotice = null,
+  onClose,
+}: BillReceiptModalProps) {
+  const [paperWidth, setPaperWidth] = useState<PrintPaperWidth>(() =>
+    normalizePaperWidth(settings.printerPaperWidth)
+  );
+  const [previewZoom, setPreviewZoom] = useState<number>(1);
+  const [printNotice, setPrintNotice] = useState<string | null>(initialPrintNotice);
+
+  useEffect(() => {
+    setPaperWidth(normalizePaperWidth(settings.printerPaperWidth));
+    setPrintNotice(initialPrintNotice);
+  }, [settings.printerPaperWidth, bill.id, initialPrintNotice]);
+
   useEffect(() => {
     if (!autoPrint) return;
-    const timer = window.setTimeout(() => {
-      window.print();
-    }, 120);
-    return () => window.clearTimeout(timer);
-  }, [autoPrint, bill.id]);
+    const rafId = window.requestAnimationFrame(() => {
+      triggerThermalPrint(paperWidth, (reason) => {
+        setPrintNotice(reason);
+      });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [autoPrint, bill.id, paperWidth]);
 
   const handlePrint = () => {
-    window.print();
+    setPrintNotice(null);
+    triggerThermalPrint(paperWidth, (reason) => {
+      setPrintNotice(reason);
+    });
   };
 
   const handleDownloadPDF = () => {
-    void downloadBillPDF(bill, settings);
+    void downloadBillPDF(bill, { ...settings, printerPaperWidth: paperWidth });
   };
 
-  const paperWidth = settings.printerPaperWidth || '80mm';
-  const modalMaxWidth = paperWidth === 'A4' ? 'max-w-2xl' : 'max-w-md';
-  const receiptMaxWidth =
-    paperWidth === '58mm'
-      ? 'max-w-[235px] p-3.5 text-[11px]'
-      : paperWidth === 'A4'
-      ? 'max-w-[600px] p-8'
-      : 'max-w-[320px] p-5';
+  const modalMaxWidth =
+    paperWidth === 'A4' || previewZoom > 1.2 ? 'max-w-3xl' : 'max-w-lg';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F140E]/60 p-4 backdrop-blur-[2px]">
-      <div className={`flex max-h-[92vh] w-full ${modalMaxWidth} flex-col overflow-hidden rounded-xl border border-[#E2D6C3] bg-[#FCF9F2] shadow-2xl`}>
-        {/* Action Header */}
-        <div className="flex items-center justify-between border-b border-[#E2D6C3] bg-[#EFE7D8] px-4 py-3">
-          <div>
-            <h3 className="font-serif text-base font-semibold text-[#1F140E]">
-              Bill Receipt
-            </h3>
-            <p className="font-mono text-xs text-[#6E4B37] tabular-nums">
-              {bill.billNumber} · {formatDateIST(bill.billedAt)} · {paperWidth}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDownloadPDF}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#C7B69D] bg-[#FCF9F2] px-3 py-1.5 text-xs font-medium text-[#3B2314] transition-colors hover:bg-[#EFE7D8] whitespace-nowrap"
-            >
-              <Download className="h-3.5 w-3.5" />
-              PDF
-            </button>
-            <button
-              type="button"
-              onClick={handlePrint}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B2314] px-3 py-1.5 text-xs font-medium text-[#FCF9F2] transition-colors hover:bg-[#2C1A10] whitespace-nowrap"
-            >
-              <Printer className="h-3.5 w-3.5" />
-              Print
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close receipt"
-              className="rounded-lg p-1.5 text-[#5C4435] hover:bg-[#E2D6C3]"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* Printable Thermal Receipt */}
-        <div className="overflow-y-auto p-5">
-          <div
-            id="printable-bill"
-            data-paper-width={paperWidth}
-            className={`mx-auto w-full ${receiptMaxWidth} rounded-lg border border-dashed border-[#C7B69D] bg-white text-[#1F140E]`}
-          >
-            {/* Header */}
-            <div className="text-center">
-              {settings.showLogoOnBill && settings.logoUrl && (
-                <img
-                  src={settings.logoUrl}
-                  alt={settings.cafeName}
-                  referrerPolicy="no-referrer"
-                  className="mx-auto mb-2 h-14 w-auto max-w-[200px] rounded-md object-contain"
-                />
-              )}
-              <h2 className="font-serif text-xl font-bold tracking-wide text-[#1F140E]">
-                {settings.cafeName}
-              </h2>
-              <p className="text-[11px] font-medium text-[#6E4B37]">
-                {settings.tagline || 'A Cozy Kingdom of Flavors'}
+    <>
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/70 p-2 sm:p-4 backdrop-blur-[2px]">
+        <div
+          className={`flex max-h-[95vh] w-full ${modalMaxWidth} flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-2xl`}
+        >
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-tint px-4 py-3">
+            <div>
+              <h3 className="text-sm font-bold text-ink">Bill Receipt Preview</h3>
+              <p className="font-mono text-xs text-muted tabular-nums">
+                {bill.billNumber} · {formatDateIST(bill.billedAt)} · {bill.items.length} item
+                {bill.items.length === 1 ? '' : 's'}
               </p>
-              {settings.address && (
-                <p className="mt-1 text-[11px] leading-snug text-[#5C4435]">
-                  {settings.address}
-                </p>
-              )}
-              {settings.phone && (
-                <p className="text-[11px] text-[#5C4435]">Ph: {settings.phone}</p>
-              )}
-              {settings.showGstOnBill && settings.gstin && (
-                <p className="font-mono text-[10px] text-[#5C4435]">
-                  GSTIN: {settings.gstin}
-                </p>
-              )}
             </div>
-
-            <div className="my-3 border-t border-dashed border-[#C7B69D]" />
-
-            {/* Meta Grid */}
-            <div className="space-y-1 text-xs">
-              <div className="flex justify-between">
-                <span className="text-[#6E4B37]">Bill No:</span>
-                <span className="font-mono font-semibold tabular-nums">
-                  {bill.billNumber}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#6E4B37]">Date &amp; Time:</span>
-                <span className="font-mono tabular-nums">
-                  {formatDateIST(bill.billedAt)}, {formatTimeIST(bill.billedAt)}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#6E4B37]">Table:</span>
-                <span className="font-medium">{bill.tableName || 'Counter'}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#6E4B37]">Served By:</span>
-                <span className="font-medium">{bill.employeeName}</span>
-              </div>
-              {bill.customerName && (
-                <div className="flex justify-between">
-                  <span className="text-[#6E4B37]">Guest:</span>
-                  <span className="font-medium">{bill.customerName}</span>
-                </div>
-              )}
-              {bill.customerPhone && (
-                <div className="flex justify-between">
-                  <span className="text-[#6E4B37]">Contact:</span>
-                  <span className="font-mono tabular-nums">{bill.customerPhone}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="my-3 border-t border-dashed border-[#C7B69D]" />
-
-            {/* Items Table */}
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-[#E2D6C3] text-[11px] font-semibold text-[#5C4435]">
-                  <th className="pb-1.5 text-left">Item</th>
-                  <th className="pb-1.5 text-right">Qty</th>
-                  <th className="pb-1.5 text-right">Rate</th>
-                  <th className="pb-1.5 text-right">Amt</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#F6F1E7]">
-                {bill.items.map((item) => (
-                  <tr key={item.id}>
-                    <td className="py-1.5 pr-2">
-                      <div className="font-medium text-[#1F140E]">{item.productName}</div>
-                      {item.notes && (
-                        <div className="text-[10px] italic text-[#6E4B37]">
-                          Note: {item.notes}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-1.5 text-right font-mono tabular-nums">
-                      {item.quantity}
-                    </td>
-                    <td className="py-1.5 text-right font-mono tabular-nums">
-                      {Number(item.unitPrice).toFixed(0)}
-                    </td>
-                    <td className="py-1.5 text-right font-mono font-medium tabular-nums">
-                      {Number(item.lineTotal).toFixed(2)}
-                    </td>
-                  </tr>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center rounded-md border border-line bg-surface p-0.5 text-[11px] font-semibold">
+                {(['58mm', '80mm', 'A4'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setPaperWidth(fmt)}
+                    className={`rounded px-2 py-1 font-mono transition-colors ${
+                      paperWidth === fmt
+                        ? 'bg-espresso text-white'
+                        : 'text-ink-soft hover:bg-surface-alt'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
                 ))}
-              </tbody>
-            </table>
-
-            <div className="my-3 border-t border-dashed border-[#C7B69D]" />
-
-            {/* Totals */}
-            <div className="space-y-1 text-xs">
-              <div className="flex justify-between text-[#5C4435]">
-                <span>Subtotal</span>
-                <span className="font-mono tabular-nums">{formatINR(bill.subtotal)}</span>
               </div>
-              {Number(bill.discountAmount) > 0 && (
-                <div className="flex justify-between text-[#15803D]">
-                  <span>Discount</span>
-                  <span className="font-mono tabular-nums">
-                    -{formatINR(bill.discountAmount)}
-                  </span>
-                </div>
-              )}
-              {Number(bill.loyaltyDiscountAmount) > 0 && (
-                <div className="flex justify-between text-[#15803D]">
-                  <span>Loyalty Redeem ({bill.loyaltyPointsRedeemed} pts)</span>
-                  <span className="font-mono tabular-nums">
-                    -{formatINR(bill.loyaltyDiscountAmount)}
-                  </span>
-                </div>
-              )}
-              {Number(bill.taxAmount) > 0 && (
-                <div className="flex justify-between text-[#5C4435]">
-                  <span>{settings.taxLabel || 'GST'}</span>
-                  <span className="font-mono tabular-nums">{formatINR(bill.taxAmount)}</span>
-                </div>
-              )}
-              <div className="mt-2 flex justify-between border-t border-[#1F140E] pt-2 text-sm font-bold text-[#1F140E]">
-                <span>Grand Total</span>
-                <span className="font-mono tabular-nums">{formatINR(bill.totalAmount)}</span>
+              <div
+                className="hidden sm:flex items-center rounded-md border border-line bg-surface p-0.5 text-[11px] font-semibold"
+                title="Preview zoom level"
+              >
+                <ZoomIn className="mx-1.5 h-3 w-3 text-subtle" />
+                {([1, 1.25, 1.4] as const).map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => setPreviewZoom(z)}
+                    className={`rounded px-1.5 py-1 font-mono transition-colors ${
+                      previewZoom === z
+                        ? 'bg-brand text-white'
+                        : 'text-ink-soft hover:bg-surface-alt'
+                    }`}
+                  >
+                    {Math.round(z * 100)}%
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleDownloadPDF}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-xs font-semibold text-ink-soft hover:bg-surface-alt whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                PDF
+              </button>
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-brand-hover whitespace-nowrap"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Print Bill
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close receipt"
+                className="rounded-lg p-1.5 text-muted hover:bg-surface-alt"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {printNotice && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <span>{printNotice}</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handlePrint}
+                  className="rounded border border-amber-300 bg-white px-2.5 py-1 font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  Retry Print
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadPDF}
+                  className="rounded bg-amber-800 px-2.5 py-1 font-semibold text-white hover:bg-amber-900"
+                >
+                  Download PDF
+                </button>
               </div>
             </div>
+          )}
 
-            <div className="my-3 border-t border-dashed border-[#C7B69D]" />
-
-            {/* Payment Info */}
-            <div className="space-y-1 text-xs">
-              <div className="flex justify-between">
-                <span className="text-[#6E4B37]">Payment Mode:</span>
-                <span className="font-semibold uppercase">{bill.paymentMethod}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#6E4B37]">Amount Paid:</span>
-                <span className="font-mono font-medium tabular-nums">
-                  {formatINR(bill.paidAmount)}
-                </span>
-              </div>
-              {Number(bill.outstandingAmount) > 0 && (
-                <div className="flex justify-between text-[#B91C1C]">
-                  <span>Balance Due:</span>
-                  <span className="font-mono font-semibold tabular-nums">
-                    {formatINR(bill.outstandingAmount)}
-                  </span>
-                </div>
-              )}
-              {bill.payments && bill.payments.length > 0 && (
-                <div className="mt-1.5 rounded bg-[#F6F1E7] p-2 text-[11px]">
-                  {bill.payments.map((p) => (
-                    <div key={p.id} className="flex justify-between text-[#5C4435]">
-                      <span>
-                        {p.method.toUpperCase()} ({formatTimeIST(p.paidAt)})
-                      </span>
-                      <span className="font-mono tabular-nums">{formatINR(p.amount)}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {(bill.loyaltyPointsEarned > 0 ||
-                bill.loyaltyPointsRedeemed > 0 ||
-                (bill.customerPointsBalance !== null &&
-                  bill.customerPointsBalance !== undefined)) && (
-                <div className="mt-1.5 rounded border border-[#E2D6C3] bg-[#FCF9F2] p-2 text-[11px]">
-                  {bill.loyaltyPointsEarned > 0 && (
-                    <div className="flex justify-between text-[#15803D]">
-                      <span>Loyalty Points Earned:</span>
-                      <span className="font-mono font-semibold tabular-nums">
-                        +{bill.loyaltyPointsEarned} pts
-                      </span>
-                    </div>
-                  )}
-                  {bill.loyaltyPointsRedeemed > 0 && (
-                    <div className="flex justify-between text-[#C2410C]">
-                      <span>Points Redeemed:</span>
-                      <span className="font-mono font-semibold tabular-nums">
-                        -{bill.loyaltyPointsRedeemed} pts
-                      </span>
-                    </div>
-                  )}
-                  {bill.customerPointsBalance !== null &&
-                    bill.customerPointsBalance !== undefined && (
-                      <div className="flex justify-between border-t border-[#EFE7D8] pt-1 mt-1 font-semibold text-[#3B2314]">
-                        <span>Available Points Balance:</span>
-                        <span className="font-mono tabular-nums">
-                          {bill.customerPointsBalance} pts
-                        </span>
-                      </div>
-                    )}
-                </div>
-              )}
-              {(bill.customerFavouriteFood ||
-                bill.customerLastOrderFood ||
-                (bill.tableId != null && (bill.customerId || bill.customerPhone || bill.customerName))) && (
-                <div className="mt-1.5 rounded border border-[#E2D6C3] bg-[#FCF9F2] p-2 text-[11px] space-y-0.5">
-                  <p className="font-semibold text-[#3B2314]">Customer Taste History</p>
-                  <div className="flex justify-between gap-2">
-                    <span className="shrink-0 text-[#6E4B37]">Favourite Food:</span>
-                    <span className="text-right font-medium text-[#1F140E]">
-                      {bill.customerFavouriteFood || 'First Visit'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="shrink-0 text-[#6E4B37]">Last Ordered:</span>
-                    <span className="text-right font-medium text-[#1F140E]">
-                      {bill.customerLastOrderFood || 'First Visit'}
-                    </span>
-                  </div>
-                </div>
-              )}
+          <div className="min-h-0 flex-1 overflow-auto overscroll-contain bg-canvas p-4 sm:p-6">
+            <div style={{ zoom: previewZoom }} className="mx-auto w-fit max-w-full pb-2">
+              <ThermalBillReceipt bill={bill} settings={settings} paperWidth={paperWidth} />
             </div>
-
-            <div className="my-3 border-t border-dashed border-[#C7B69D]" />
-            <p className="text-center text-[11px] font-medium text-[#5C4435]">
-              {settings.billFooterNote || 'Kiaan · Warm Bites. Cozy Vibes.'}
-            </p>
           </div>
         </div>
       </div>
-    </div>
+
+      <ReceiptPrintPortal priority="modal" paperWidth={paperWidth}>
+        <ThermalBillReceipt bill={bill} settings={settings} paperWidth={paperWidth} forPrint />
+      </ReceiptPrintPortal>
+    </>
+  );
+}
+
+interface KotReceiptModalProps {
+  order: ActiveOrder;
+  cafeName?: string;
+  paperWidth?: string;
+  autoPrint?: boolean;
+  onClose: () => void;
+}
+
+export function KotReceiptModal({
+  order,
+  cafeName = 'KIAAN CAFE',
+  paperWidth = '80mm',
+  autoPrint = false,
+  onClose,
+}: KotReceiptModalProps) {
+  const normalizedWidth = normalizePaperWidth(paperWidth);
+  const [printNotice, setPrintNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!autoPrint) return;
+    const rafId = window.requestAnimationFrame(() => {
+      triggerThermalPrint(normalizedWidth, (reason) => {
+        setPrintNotice(reason);
+      });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [autoPrint, order.id, normalizedWidth]);
+
+  const handlePrintKot = () => {
+    setPrintNotice(null);
+    triggerThermalPrint(normalizedWidth, (reason) => {
+      setPrintNotice(reason);
+    });
+  };
+
+  return (
+    <>
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-espresso/70 p-2 sm:p-4 backdrop-blur-[2px]">
+        <div className="flex max-h-[95vh] w-full max-w-md flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-2xl">
+          <div className="flex shrink-0 items-center justify-between border-b border-line bg-surface-tint px-4 py-3">
+            <div>
+              <h3 className="text-sm font-bold text-ink">Kitchen Order Ticket (KOT)</h3>
+              <p className="font-mono text-xs text-muted">
+                {order.orderNumber} · {order.tableName || 'Counter'} · {normalizedWidth}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePrintKot}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-hover"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                Print KOT
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg p-1.5 text-muted hover:bg-surface-alt"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {printNotice && (
+            <div className="flex shrink-0 items-start gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <span>{printNotice}</span>
+            </div>
+          )}
+
+          <div className="min-h-0 flex-1 overflow-auto overscroll-contain bg-canvas p-4 sm:p-5">
+            <ThermalKotReceipt order={order} cafeName={cafeName} paperWidth={normalizedWidth} />
+          </div>
+        </div>
+      </div>
+
+      <ReceiptPrintPortal priority="modal" paperWidth={normalizedWidth}>
+        <ThermalKotReceipt
+          order={order}
+          cafeName={cafeName}
+          paperWidth={normalizedWidth}
+          forPrint
+        />
+      </ReceiptPrintPortal>
+    </>
   );
 }

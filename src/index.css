@@ -1,31 +1,39 @@
 @import "tailwindcss";
 
 @theme {
-  --font-serif: "Playfair Display", Georgia, serif;
   --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-cream-50: #FCF9F2;
-  --color-cream-100: #F6F1E7;
-  --color-cream-200: #EFE7D8;
-  --color-cream-300: #E2D6C3;
-  --color-espresso-950: #1F140E;
-  --color-espresso-900: #2C1A10;
-  --color-espresso-800: #3B2314;
-  --color-espresso-700: #523422;
-  --color-espresso-600: #6E4B37;
-  --color-espresso-500: #8A6A56;
+  /* Original KIAAN CAFE Brand Palette (extracted from Kiaan logo & official menus) */
+  --color-canvas: #f5f2eb;
+  --color-surface: #ffffff;
+  --color-surface-tint: #f8f5ef;
+  --color-surface-alt: #ede7dc;
+  --color-line: #e2dad0;
+  --color-line-strong: #cfc4b7;
+
+  --color-ink: #251911;
+  --color-ink-soft: #3d2e24;
+  --color-muted: #6e6661;
+  --color-subtle: #968c84;
+
+  --color-espresso: #251911;
+  --color-espresso-hover: #38271c;
+  --color-espresso-soft: #332319;
+  --color-espresso-line: #4a3528;
+
+  --color-brand: #8a1c0e;
+  --color-brand-hover: #6f160b;
+  --color-brand-dark: #541108;
+  --color-brand-soft: #f6e9e4;
+  --color-brand-border: #e0c5bc;
 }
 
 @layer base {
   body {
     font-family: var(--font-sans);
-    background-color: #F6F1E7;
-    color: #1F140E;
-  }
-
-  h1, h2, .font-display {
-    font-family: var(--font-serif);
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
   }
 }
 
@@ -33,54 +41,76 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom subtle scrollbars */
+/* Subtle warm KIAAN POS scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #EFE7D8;
+  background: #ede7dc;
 }
 ::-webkit-scrollbar-thumb {
-  background: #C7B69D;
+  background: #cfc4b7;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #8A6A56;
+  background: #968c84;
 }
 
-/* Thermal & A4 Bill Print Rules */
+/* Thermal & A4 Bill / KOT Print Rules */
+#print-root {
+  display: none;
+}
+
 @media print {
-  body * {
-    visibility: hidden !important;
-  }
-  #printable-bill,
-  #printable-bill * {
-    visibility: visible !important;
-  }
-  #printable-bill {
-    position: fixed !important;
-    left: 0 !important;
-    top: 0 !important;
-    width: 100% !important;
-    max-width: 80mm !important;
-    margin: 0 auto !important;
-    padding: 8px !important;
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
     background: #ffffff !important;
     color: #000000 !important;
-    box-shadow: none !important;
-    border: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
-  #printable-bill[data-paper-width="58mm"] {
+
+  body.has-print-portal #root,
+  body:has(#print-root:not(:empty)) #root {
+    display: none !important;
+  }
+
+  body.has-print-portal #print-root,
+  body:has(#print-root:not(:empty)) #print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  #printable-bill-sheet {
+    margin: 0 auto !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  #printable-bill-sheet[data-paper-width="58mm"] {
+    width: 58mm !important;
     max-width: 58mm !important;
-    padding: 4px !important;
-    font-size: 11px !important;
   }
-  #printable-bill[data-paper-width="80mm"] {
+
+  #printable-bill-sheet[data-paper-width="80mm"] {
+    width: 80mm !important;
     max-width: 80mm !important;
   }
-  #printable-bill[data-paper-width="A4"] {
+
+  #printable-bill-sheet[data-paper-width="A4"] {
+    width: 100% !important;
     max-width: 190mm !important;
-    padding: 12mm !important;
   }
 }

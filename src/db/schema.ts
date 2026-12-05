@@ -88,15 +88,47 @@ export const menuCategories = pgTable('menu_categories', {
   active: boolean('active').notNull().default(true),
 });
 
+export interface ProductVariant {
+  name: string;
+  price: number;
+}
+
+export interface ProductAddon {
+  name: string;
+  price: number;
+}
+
 export const products = pgTable('products', {
   id: serial('id').primaryKey(),
   categoryId: integer('category_id').references(() => menuCategories.id, { onDelete: 'set null' }),
   name: text('name').notNull(),
+  shortCode: text('short_code').notNull().default(''),
   description: text('description').default(''),
+  imageUrl: text('image_url').default(''),
   price: numeric('price', { precision: 12, scale: 2 }).notNull(),
   taxRate: numeric('tax_rate', { precision: 5, scale: 2 }).notNull().default('5.00'),
   isVeg: boolean('is_veg').notNull().default(true),
+  isFavorite: boolean('is_favorite').notNull().default(false),
   available: boolean('available').notNull().default(true),
+  variants: jsonb('variants').$type<ProductVariant[]>().notNull().default([]),
+  addons: jsonb('addons').$type<ProductAddon[]>().notNull().default([]),
+  trackInventory: boolean('track_inventory').notNull().default(false),
+  stockQuantity: numeric('stock_quantity', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  lowStockThreshold: numeric('low_stock_threshold', { precision: 12, scale: 2 }).notNull().default('5.00'),
+  unit: text('unit').notNull().default('pcs'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const offers = pgTable('offers', {
+  id: serial('id').primaryKey(),
+  title: text('title').notNull(),
+  code: text('code').notNull().unique(),
+  discountType: text('discount_type').notNull().default('percent'), // 'percent' | 'flat'
+  discountValue: numeric('discount_value', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  minOrderAmount: numeric('min_order_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  maxDiscountAmount: numeric('max_discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  active: boolean('active').notNull().default(true),
+  description: text('description').default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -104,12 +136,30 @@ export const orders = pgTable('orders', {
   id: serial('id').primaryKey(),
   orderNumber: text('order_number').notNull().unique(),
   tableId: integer('table_id').references(() => cafeTables.id, { onDelete: 'set null' }),
-  orderType: text('order_type').notNull().default('dine_in'), // 'dine_in' | 'takeaway'
+  orderType: text('order_type').notNull().default('dine_in'), // 'dine_in' | 'takeaway' | 'delivery'
   employeeId: integer('employee_id').references(() => employees.id, { onDelete: 'set null' }),
   employeeName: text('employee_name').notNull().default('Staff'),
+  customerId: integer('customer_id').references(() => customers.id, { onDelete: 'set null' }),
   customerName: text('customer_name').default(''),
   customerPhone: text('customer_phone').default(''),
-  status: text('status').notNull().default('open'), // 'open' | 'billing_pending' | 'completed' | 'cancelled'
+  selectedOfferId: integer('selected_offer_id').references(() => offers.id, { onDelete: 'set null' }),
+  manualDiscount: numeric('manual_discount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  itemDiscountAmount: numeric('item_discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  billDiscountAmount: numeric('bill_discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  discountAmount: numeric('discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  additionalCharges: numeric('additional_charges', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  subtotal: numeric('subtotal', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  cgstAmount: numeric('cgst_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  sgstAmount: numeric('sgst_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  taxAmount: numeric('tax_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
+  paymentMethod: text('payment_method').notNull().default('cash'),
+  paymentStatus: text('payment_status').notNull().default('unpaid'), // 'unpaid' | 'partial' | 'paid'
+  billId: integer('bill_id'),
+  billNumber: text('bill_number').default(''),
+  kotCount: integer('kot_count').notNull().default(0),
+  lastKotAt: timestamp('last_kot_at'),
+  status: text('status').notNull().default('open'), // 'open' | 'new' | 'preparing' | 'ready' | 'served' | 'billing_pending' | 'hold' | 'completed' | 'cancelled'
   notes: text('notes').default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -124,7 +174,10 @@ export const orderItems = pgTable('order_items', {
   productName: text('product_name').notNull(),
   unitPrice: numeric('unit_price', { precision: 12, scale: 2 }).notNull(),
   quantity: integer('quantity').notNull().default(1),
+  discountAmount: numeric('discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
   taxRate: numeric('tax_rate', { precision: 5, scale: 2 }).notNull().default('5.00'),
+  variantName: text('variant_name').default(''),
+  addonsJson: jsonb('addons_json').$type<ProductAddon[]>().notNull().default([]),
   notes: text('notes').default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -160,6 +213,7 @@ export const bills = pgTable('bills', {
   loyaltyDiscountAmount: numeric('loyalty_discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
   loyaltyPointsEarned: integer('loyalty_points_earned').notNull().default(0),
   loyaltyPointsRedeemed: integer('loyalty_points_redeemed').notNull().default(0),
+  additionalCharges: numeric('additional_charges', { precision: 12, scale: 2 }).notNull().default('0.00'),
   taxAmount: numeric('tax_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
   totalAmount: numeric('total_amount', { precision: 12, scale: 2 }).notNull(),
   paidAmount: numeric('paid_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
@@ -195,6 +249,7 @@ export const billItems = pgTable('bill_items', {
   productName: text('product_name').notNull(),
   quantity: integer('quantity').notNull(),
   unitPrice: numeric('unit_price', { precision: 12, scale: 2 }).notNull(),
+  discountAmount: numeric('discount_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
   taxRate: numeric('tax_rate', { precision: 5, scale: 2 }).notNull().default('5.00'),
   taxAmount: numeric('tax_amount', { precision: 12, scale: 2 }).notNull().default('0.00'),
   lineTotal: numeric('line_total', { precision: 12, scale: 2 }).notNull(),
@@ -275,6 +330,7 @@ export const settings = pgTable('settings', {
   phone: text('phone').notNull().default('+91 98765 43210'),
   email: text('email').notNull().default('hello@kiaancafe.in'),
   gstin: text('gstin').notNull().default(''),
+  fssaiNumber: text('fssai_number').notNull().default(''),
   logoUrl: text('logo_url').notNull().default('/src/assets/images/kiaan_logo.png'),
   defaultTaxRate: numeric('default_tax_rate', { precision: 5, scale: 2 }).notNull().default('5.00'),
   taxEnabled: boolean('tax_enabled').notNull().default(true),

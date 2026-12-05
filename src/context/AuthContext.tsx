@@ -13,6 +13,7 @@ export type SyncResource =
   | 'menu'
   | 'employees'
   | 'settings'
+  | 'offers'
   | 'loyalty';
 
 interface AuthContextValue {
@@ -42,6 +43,7 @@ const initialSyncVersion: Record<SyncResource, number> = {
   menu: 0,
   employees: 0,
   settings: 0,
+  offers: 0,
   loyalty: 0,
 };
 

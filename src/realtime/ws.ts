@@ -12,6 +12,7 @@ export type SyncResource =
   | 'menu'
   | 'employees'
   | 'loyalty'
+  | 'offers'
   | 'settings';
 
 export interface BroadcastEvent {
